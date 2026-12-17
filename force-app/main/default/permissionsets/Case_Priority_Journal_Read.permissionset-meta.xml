@@ -3,6 +3,11 @@
     <description>Read access for inspection of shared Case escalation runs and change records.</description>
     <fieldPermissions>
         <editable>false</editable>
+        <field>Agent_Action_Change__c.Task_Record_Id__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
         <field>Agent_Action_Change__c.Before_Value__c</field>
         <readable>true</readable>
     </fieldPermissions>

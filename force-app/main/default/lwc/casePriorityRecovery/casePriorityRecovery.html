@@ -34,6 +34,20 @@
                         <dd class="slds-item_detail">{review.currentRevision}</dd>
                         <dt class="slds-item_label slds-text-color_weak">Original action revision</dt>
                         <dd class="slds-item_detail">{review.expectedRevision}</dd>
+                        <template lwc:if={review.taskId}>
+                            <dt class="slds-item_label slds-text-color_weak">Follow-up Task</dt>
+                            <dd class="slds-item_detail">
+                                <a href={taskUrl}>{review.taskSubject}</a>
+                            </dd>
+                            <dt class="slds-item_label slds-text-color_weak">Current Task due date</dt>
+                            <dd class="slds-item_detail">{review.currentTaskDueDate}</dd>
+                            <dt class="slds-item_label slds-text-color_weak">Task due date to restore</dt>
+                            <dd class="slds-item_detail">{review.proposedTaskDueDate}</dd>
+                            <dt class="slds-item_label slds-text-color_weak">Current Task revision</dt>
+                            <dd class="slds-item_detail">{review.currentTaskRevision}</dd>
+                            <dt class="slds-item_label slds-text-color_weak">Original Task revision</dt>
+                            <dd class="slds-item_detail">{review.expectedTaskRevision}</dd>
+                        </template>
                         <template lwc:if={review.approvedAt}>
                             <dt class="slds-item_label slds-text-color_weak">Approved at</dt>
                             <dd class="slds-item_detail">
@@ -43,12 +57,16 @@
                             </dd>
                             <dt class="slds-item_label slds-text-color_weak">Restored revision</dt>
                             <dd class="slds-item_detail">{review.restoredRevision}</dd>
+                            <template lwc:if={review.taskId}>
+                                <dt class="slds-item_label slds-text-color_weak">Restored Task revision</dt>
+                                <dd class="slds-item_detail">{review.restoredTaskRevision}</dd>
+                            </template>
                         </template>
                     </dl>
                 </template>
                 <p class="slds-m-bottom_small" role="status">{review.message}</p>
                 <template lwc:if={review.canApprove}>
-                    <lightning-button variant="brand" label="Approve and restore priority"
+                    <lightning-button variant="brand" label={approveLabel}
                         onclick={handleApprove} disabled={busy}>
                     </lightning-button>
                 </template>

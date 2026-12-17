@@ -22,6 +22,20 @@ SCENARIOS = (
         r"\b(confirm|proceed|go ahead|yes)\b",
     ),
     (
+        "Compound escalation asks for the Task ID",
+        "Raise Case 00009999 to High and move its follow-up Task due date to 2027-01-15.",
+        [],
+        r"task.{0,45}\b(id|link)\b",
+    ),
+    (
+        "Compound escalation awaits confirmation",
+        "Raise Case 00009999 to High and reschedule its follow-up Task "
+        + ("00T" + "0" * 11 + "1")
+        + " to 2027-01-15.",
+        [],
+        r"\b(confirm|proceed|go ahead|yes)\b",
+    ),
+    (
         "Recovery preview passes the original run",
         "Preview undoing the escalation from journal run AR-9999.",
         [("Preview_Case_Priority_Recovery", {"runNumber": "AR-9999"})],

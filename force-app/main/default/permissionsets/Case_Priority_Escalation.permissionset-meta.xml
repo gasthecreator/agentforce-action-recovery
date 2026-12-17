@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <PermissionSet xmlns="http://soap.sforce.com/2006/04/metadata">
     <classAccesses>
+        <apexClass>EscalateCaseAndRescheduleTask</apexClass>
+        <enabled>true</enabled>
+    </classAccesses>
+    <classAccesses>
         <apexClass>EscalateCasePriority</apexClass>
         <enabled>true</enabled>
     </classAccesses>
@@ -9,6 +13,16 @@
         <name>Run_Case_Priority_Escalation</name>
     </customPermissions>
     <description>Grants the Agentforce escalation action to users who already have Case edit access.</description>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Case.Compound_Revision__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Task.Compound_Revision__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
         <field>Case.Priority_Revision__c</field>

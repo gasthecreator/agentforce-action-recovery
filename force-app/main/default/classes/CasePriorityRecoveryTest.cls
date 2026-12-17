@@ -147,6 +147,171 @@ private class CasePriorityRecoveryTest {
         }
     }
 
+    @IsTest
+    static void oneApprovalRestoresCaseAndTaskAndReplayDoesNotWriteAgain() {
+        System.runAs(reviewer('recvone')) {
+            Case demo = freshCase();
+            Date originalDue = Date.today().addDays(7);
+            Date rescheduledDue = originalDue.addDays(3);
+            Task followUp = freshTask(demo.Id, originalDue);
+            String run = escalatePair(demo, followUp, rescheduledDue);
+            Test.startTest();
+            CasePriorityRecovery.Result preview = prepare(run);
+            System.assertEquals('READY', preview.status, preview.message);
+            CasePriorityRecoveryView review = CasePriorityRecovery.loadReview(preview.planNumber);
+            System.assertEquals(true, review.canApprove);
+            System.assertEquals(followUp.Id, review.taskId);
+            System.assertEquals(rescheduledDue, review.currentTaskDueDate);
+            System.assertEquals(originalDue, review.proposedTaskDueDate);
+            assertPair(demo.Id, followUp.Id, 'High', rescheduledDue, 1, 1);
+            CasePriorityRecoveryView restored = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            CasePriorityRecoveryView replay = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            Test.stopTest();
+
+            System.assertEquals('RESTORED', restored.status);
+            System.assertEquals('RESTORED', replay.status);
+            System.assertEquals(restored.approvedAt, replay.approvedAt);
+            System.assertEquals(2, replay.restoredRevision);
+            System.assertEquals(2, replay.restoredTaskRevision);
+            assertPair(demo.Id, followUp.Id, 'Low', originalDue, 2, 2);
+
+            String planNumber = preview.planNumber;
+            Recovery_Plan__c receipt = [
+                SELECT Approved_By__c, Approved_At__c, Restored_Revision__c, Restored_Task_Revision__c
+                FROM Recovery_Plan__c WHERE Name = :planNumber WITH SYSTEM_MODE
+            ];
+            System.assertEquals(UserInfo.getUserId(), receipt.Approved_By__c);
+            System.assertEquals(restored.approvedAt, receipt.Approved_At__c);
+            System.assertEquals(2, receipt.Restored_Revision__c);
+            System.assertEquals(2, receipt.Restored_Task_Revision__c);
+            List<Agent_Action_Change__c> journal = [
+                SELECT Field_API_Name__c, Before_Value__c, After_Value__c, After_Revision__c, Task_Record_Id__c
+                FROM Agent_Action_Change__c WHERE Action_Run__r.Name = :run
+                WITH SYSTEM_MODE ORDER BY Field_API_Name__c
+            ];
+            System.assertEquals(2, journal.size());
+            System.assertEquals('ActivityDate', journal[0].Field_API_Name__c);
+            System.assertEquals(String.valueOf(originalDue), journal[0].Before_Value__c);
+            System.assertEquals(String.valueOf(rescheduledDue), journal[0].After_Value__c);
+            System.assertEquals(String.valueOf(followUp.Id), journal[0].Task_Record_Id__c);
+            System.assertEquals(1, journal[0].After_Revision__c);
+            System.assertEquals('Priority', journal[1].Field_API_Name__c);
+            System.assertEquals('Low', journal[1].Before_Value__c);
+            System.assertEquals('High', journal[1].After_Value__c);
+            System.assertEquals(1, journal[1].After_Revision__c);
+        }
+    }
+
+    @IsTest
+    static void newerCaseEditBlocksBothEvenWhenThePriorityIsUnchanged() {
+        System.runAs(reviewer('recvone')) {
+            Case demo = freshCase();
+            Date originalDue = Date.today().addDays(7);
+            Date rescheduledDue = originalDue.addDays(3);
+            Task followUp = freshTask(demo.Id, originalDue);
+            String run = escalatePair(demo, followUp, rescheduledDue);
+            CasePriorityRecovery.Result preview = prepare(run);
+            System.assertEquals('READY', preview.status, preview.message);
+
+            update as user new Case(Id = demo.Id, Subject = 'Newer Case edit');
+            Test.startTest();
+            assertBlockedPair(preview.planNumber);
+            System.assertEquals('STALE', prepare(run).status);
+            Test.stopTest();
+
+            assertPair(demo.Id, followUp.Id, 'High', rescheduledDue, 2, 1);
+            Case edited = [SELECT Subject FROM Case WHERE Id = :demo.Id WITH USER_MODE];
+            System.assertEquals('Newer Case edit', edited.Subject);
+        }
+    }
+
+    @IsTest
+    static void newerTaskEditsBlockBothEvenWhenDueDateReturnsToReviewedValue() {
+        System.runAs(reviewer('recvone')) {
+            Case demo = freshCase();
+            Date originalDue = Date.today().addDays(7);
+            Date rescheduledDue = originalDue.addDays(3);
+            Task followUp = freshTask(demo.Id, originalDue);
+            String run = escalatePair(demo, followUp, rescheduledDue);
+            CasePriorityRecovery.Result preview = prepare(run);
+            System.assertEquals('READY', preview.status, preview.message);
+
+            update as user new Task(Id = followUp.Id, ActivityDate = rescheduledDue.addDays(1));
+            update as user new Task(Id = followUp.Id, ActivityDate = rescheduledDue);
+            Test.startTest();
+            assertBlockedPair(preview.planNumber);
+            System.assertEquals('STALE', prepare(run).status);
+            Test.stopTest();
+
+            assertPair(demo.Id, followUp.Id, 'High', rescheduledDue, 1, 3);
+        }
+    }
+
+    @IsTest
+    static void unrelatedTaskCannotBeRescheduledAndRetryCannotDuplicateACompoundRun() {
+        System.runAs(reviewer('recvone')) {
+            Case demo = freshCase();
+            Case other = freshCase();
+            Date originalDue = Date.today().addDays(7);
+            Date rescheduledDue = originalDue.addDays(3);
+            Task followUp = freshTask(other.Id, originalDue);
+            System.assertEquals('UNAVAILABLE', requestPair(demo, followUp, rescheduledDue).status);
+            assertPair(demo.Id, followUp.Id, 'Low', originalDue, 0, 0);
+            escalatePair(other, followUp, rescheduledDue);
+            System.assertEquals('NO_CHANGE', requestPair(other, followUp, rescheduledDue).status);
+            System.assertEquals(1, [SELECT count() FROM Agent_Action_Run__c WITH SYSTEM_MODE]);
+            System.assertEquals(2, [SELECT count() FROM Agent_Action_Change__c WITH SYSTEM_MODE]);
+        }
+    }
+
+    private static void assertBlockedPair(String planNumber) {
+        CasePriorityRecoveryView review = CasePriorityRecovery.approveRecovery(planNumber);
+        System.assertEquals('STALE', review.status);
+        System.assertEquals(false, review.canApprove);
+        Recovery_Plan__c plan = [
+            SELECT State__c, Approved_At__c, Approved_By__c, Restored_Revision__c, Restored_Task_Revision__c
+            FROM Recovery_Plan__c WHERE Name = :planNumber WITH SYSTEM_MODE
+        ];
+        System.assertEquals('STALE', plan.State__c);
+        System.assertEquals(null, plan.Approved_At__c);
+        System.assertEquals(null, plan.Approved_By__c);
+        System.assertEquals(null, plan.Restored_Revision__c);
+        System.assertEquals(null, plan.Restored_Task_Revision__c);
+    }
+
+    private static void assertPair(Id caseId, Id taskId, String priority, Date dueDate,
+        Decimal caseRevision, Decimal taskRevision) {
+        Case ticket = [SELECT Priority, Compound_Revision__c FROM Case WHERE Id = :caseId WITH USER_MODE];
+        Task followUp = [SELECT ActivityDate, Compound_Revision__c FROM Task WHERE Id = :taskId WITH USER_MODE];
+        System.assertEquals(priority, ticket.Priority);
+        System.assertEquals(dueDate, followUp.ActivityDate);
+        System.assertEquals(caseRevision, ticket.Compound_Revision__c);
+        System.assertEquals(taskRevision, followUp.Compound_Revision__c);
+    }
+
+    private static Task freshTask(Id caseId, Date dueDate) {
+        Task followUp = new Task(
+            WhatId = caseId, Subject = 'Synthetic follow-up', ActivityDate = dueDate,
+            Status = 'Not Started', Priority = 'Normal'
+        );
+        insert as user followUp;
+        return followUp;
+    }
+
+    private static EscalateCaseAndRescheduleTask.Result requestPair(Case demo, Task followUp, Date dueDate) {
+        EscalateCaseAndRescheduleTask.Request request = new EscalateCaseAndRescheduleTask.Request();
+        request.caseNumber = demo.CaseNumber;
+        request.taskId = followUp.Id;
+        request.dueDate = String.valueOf(dueDate);
+        return EscalateCaseAndRescheduleTask.run(new List<EscalateCaseAndRescheduleTask.Request>{ request })[0];
+    }
+
+    private static String escalatePair(Case demo, Task followUp, Date dueDate) {
+        EscalateCaseAndRescheduleTask.Result result = requestPair(demo, followUp, dueDate);
+        System.assertEquals('UPDATED', result.status, result.message);
+        return result.runNumber;
+    }
+
     private static User fixtureUser(String alias) {
         String address = alias + '.' + EncodingUtil.convertToHex(Crypto.generateAesKey(128)) + '@example.invalid';
         return new User(

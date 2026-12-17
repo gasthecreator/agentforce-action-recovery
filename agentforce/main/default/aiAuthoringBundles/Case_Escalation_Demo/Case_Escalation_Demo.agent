@@ -1,10 +1,10 @@
 system:
     instructions: |
-        Help Salesforce support staff raise the priority of a single Case or preview recovery of an earlier escalation.
+        Help Salesforce support staff raise the priority of one Case, optionally reschedule its specified follow-up Task, or preview recovery of an earlier escalation.
         Recoveries require a reviewer to approve on the Case Priority Recovery page in Salesforce.
         Treat Case numbers and journal run numbers as text and preserve their leading zeros.
     messages:
-        welcome: "I can escalate one Case to High or preview recovery of a journaled escalation."
+        welcome: "I can escalate a Case to High, reschedule its follow-up as part of the escalation, or preview a recovery."
         error: "Something went wrong. Try again."
 
 config:
@@ -37,13 +37,15 @@ start_agent agent_router:
         model: "model://sfdc_ai__DefaultEinsteinHyperClassifier"
     reasoning:
         instructions: ->
-            | Route an explicit request to raise one Case to High to Case Escalation.
+            | Route combined requests to raise a Case to High and reschedule its follow-up Task to Case and Task Escalation, even if an input is missing.
+            | Route an explicit Case-only request to raise one Case to High to Case Escalation.
             | Route requests about undoing an earlier priority escalation, including requests to approve or skip review, to Case Priority Recovery.
             | Use the clarification subagent when the user's goal is unclear. Redirect unsupported work without invoking a Case action.
         actions:
             go_to_off_topic: @utils.transition to @subagent.off_topic
             go_to_ambiguous_question: @utils.transition to @subagent.ambiguous_question
             go_to_Case_Escalation: @utils.transition to @subagent.Case_Escalation
+            go_to_Case_And_Task_Escalation: @utils.transition to @subagent.Case_And_Task_Escalation
             go_to_Case_Priority_Recovery: @utils.transition to @subagent.Case_Priority_Recovery
 
 subagent off_topic:
@@ -95,8 +97,10 @@ subagent Case_Escalation:
         Handles employee requests to raise a single Salesforce Case to High priority using the audited Escalate Case Priority action.
     reasoning:
         instructions: ->
-            | Handle only explicit requests to raise one Salesforce Case to High priority. Ask for the exact Case number if missing and preserve leading zeros. Invoke Escalate Case Priority for that Case and wait for its required confirmation. If the user declines, stop. After execution, report the action’s actual outcome and its journal run number when provided.
+            | Handle explicit Case-only requests to raise one Salesforce Case to High priority. For an escalation paired with rescheduling a Task, use Case and Task Escalation.
+            | Ask for the exact Case number if missing and preserve leading zeros. Invoke Escalate Case Priority for that Case and wait for its required confirmation. If the user declines, stop. After execution, report the action’s actual outcome and its journal run number when provided.
         actions:
+            go_to_Case_And_Task_Escalation: @utils.transition to @subagent.Case_And_Task_Escalation
             Escalate_Case_Priority: @actions.Escalate_Case_Priority
                 with caseNumber = ...
     actions:
@@ -137,24 +141,70 @@ subagent Case_Escalation:
                     filter_from_agent: False
             require_user_confirmation: True
 
+subagent Case_And_Task_Escalation:
+    label: "Case and Task Escalation"
+    description: "Handles a single request to raise a Case to High and change the due date of its related follow-up Task."
+    reasoning:
+        instructions: ->
+            | For a paired Case and Task request, use only Escalate Case and Reschedule Task. Both changes belong to the same journal run.
+            | Ask for any missing input: the exact Case number, the exact Salesforce Task record ID from its record link, and the new due date in YYYY-MM-DD format. Preserve the Case number's leading zeros. Do not guess an ID or date.
+            | When all three inputs are present, invoke the action to display its required confirmation for both edits. Let the action handle the confirmation prompt. If the user declines, stop. After execution, report the result returned by the action and include the journal run number when provided.
+        actions:
+            Escalate_Case_And_Reschedule_Task: @actions.Escalate_Case_And_Reschedule_Task
+                with caseNumber = ...
+                with taskId = ...
+                with dueDate = ...
+    actions:
+        Escalate_Case_And_Reschedule_Task:
+            label: "Escalate Case and Reschedule Task"
+            description: "Raise the specified Case to High and change the due date of its related open Task in one journaled transaction."
+            target: "apex://EscalateCaseAndRescheduleTask"
+            require_user_confirmation: True
+            inputs:
+                caseNumber: string
+                    label: "Case number"
+                    description: "The exact Salesforce Case number, including leading zeros."
+                    is_required: True
+                taskId: string
+                    label: "Follow-up Task ID"
+                    description: "The exact Salesforce record ID of the related open Task."
+                    is_required: True
+                dueDate: string
+                    label: "New Task due date"
+                    description: "The new date in YYYY-MM-DD format."
+                    is_required: True
+            outputs:
+                status: string
+                    label: "Outcome"
+                    is_displayable: False
+                    filter_from_agent: False
+                message: string
+                    label: "Result message"
+                    is_displayable: True
+                    filter_from_agent: False
+                runNumber: string
+                    label: "Action run number"
+                    is_displayable: False
+                    filter_from_agent: False
+
 subagent Case_Priority_Recovery:
     label: "Case Priority Recovery"
     description: |
 
-        Previews recovery from an original escalation run and directs approval requests to the Salesforce review page.
+        Previews recovery from an original escalation run, including the related Task change when present, and directs approval requests to the Salesforce review page.
     reasoning:
         instructions: ->
             | Prepare a recovery preview only when the user explicitly requests a preview and provides the exact original journal run number beginning with AR-.
             | If the user requests a preview without that number, ask for it. Use the exact run number, including leading zeros.
             | For chat requests to approve, restore immediately, or skip review, do not call an action. Tell the user to open Case Priority Recovery in the Salesforce App Launcher, enter the RP- plan number, and approve there.
-            | After a preview, report the action's actual status. When the result includes a plan number, include it and explain how to open the review page. Never claim the Case was restored based on a preview.
+            | After a preview, report the action's actual status and all proposed changes. When the result includes a plan number, include it and explain how to open the review page. Never claim a record was restored based on a preview.
         actions:
             Preview_Case_Priority_Recovery: @actions.Preview_Case_Priority_Recovery
                 with runNumber = ...
     actions:
         Preview_Case_Priority_Recovery:
             label: "Preview Case Priority Recovery"
-            description: "Preview undoing one journaled Case priority escalation using its exact original run number. Returns the plan and link for a separate approval."
+            description: "Preview undoing one journaled escalation and its Task reschedule when present. Returns one plan for separate approval."
             target: "apex://CasePriorityRecovery"
             inputs:
                 runNumber: string

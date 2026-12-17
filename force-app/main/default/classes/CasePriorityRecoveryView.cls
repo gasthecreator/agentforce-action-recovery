@@ -10,6 +10,13 @@ public class CasePriorityRecoveryView {
     @AuraEnabled public String proposedPriority { get; set; }
     @AuraEnabled public Decimal expectedRevision { get; set; }
     @AuraEnabled public Decimal restoredRevision { get; set; }
+    @AuraEnabled public Id taskId { get; set; }
+    @AuraEnabled public String taskSubject { get; set; }
+    @AuraEnabled public Date currentTaskDueDate { get; set; }
+    @AuraEnabled public Date proposedTaskDueDate { get; set; }
+    @AuraEnabled public Decimal currentTaskRevision { get; set; }
+    @AuraEnabled public Decimal expectedTaskRevision { get; set; }
+    @AuraEnabled public Decimal restoredTaskRevision { get; set; }
     @AuraEnabled public Datetime expiresAt { get; set; }
     @AuraEnabled public Datetime approvedAt { get; set; }
 }

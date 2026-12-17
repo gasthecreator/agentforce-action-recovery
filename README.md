@@ -1,6 +1,6 @@
 # Agentforce Action Recovery
 
-Agentforce Action Recovery is a Salesforce Developer Edition prototype for reversing an agent's earlier Case priority change. Agentforce prepares a recovery plan from the original action journal. A reviewer approves the plan in a Lightning Web Component. Apex checks the Case again before restoring the old priority, so a newer edit can block a stale plan even when the current value looks unchanged.
+Agentforce Action Recovery is a Salesforce Developer Edition prototype for reversing an agent's Case escalation. An escalation can change the Case priority on its own or also reschedule its follow-up Task. Agentforce prepares one recovery plan from the original journal. A reviewer approves it in Lightning. For a combined action, Apex checks both records before restoring either one.
 
 ## Verified demo
 
@@ -11,7 +11,7 @@ Both scenarios ran on synthetic Cases in Agentforce Builder's **Live Test** and 
 | `AR-0000` · `RP-0000` · Case `00001034` | The plan proposed High → Low at revision 1. A canceled approval left the Case at High, revision 1. With that same plan still open, separate Salesforce edits changed priority High → Medium → High. | Apex rejected the stale approval. The plan recorded **STALE**, and the Case stayed **High at revision 3**. |
 | `AR-0001` · `RP-0001` · Case `00001035` | A separate escalation changed Low → High at revision 1. The reviewer opened an eligible plan and confirmed the restore. | Salesforce restored the Case to **Low at revision 2**. The plan recorded **RESTORED** with an approval receipt. |
 
-Both original escalation journal rows remained intact. **All 9 Apex tests passed** in the Developer Edition, covering the escalation and recovery workflows, including intervening edits, replayed approvals, expired reviews, and plan ownership.
+Both original escalation journal rows remained intact. **All 13 Apex tests passed** in the Developer Edition, covering Case-only and compound escalations and recoveries, including intervening edits, replayed approvals, expired reviews, and plan ownership.
 
 To show the recorded outcomes, open **Case Priority Recovery** from the App Launcher and look up `RP-0000` and `RP-0001`. Use fresh synthetic Cases to repeat the workflow from the beginning.
 
@@ -19,15 +19,13 @@ To show the recorded outcomes, open **Case Priority Recovery** from the App Laun
 
 The [Agent Script](agentforce/main/default/aiAuthoringBundles/Case_Escalation_Demo/Case_Escalation_Demo.agent) versions the escalation and recovery instructions, action inputs, and confirmation setting. Both checks require Python 3, a recent Salesforce CLI on `PATH`, and an authenticated developer org.
 
-**Agent behavior.** Run this from the project root after authorizing an Agentforce-enabled developer org. The script uses Salesforce's simulated preview and checks the response and action trace for each prompt. It covers a missing Case number, escalation confirmation, the exact run number passed into a preview, approval instructions, and an attempt to skip review. Simulated action results use mock data. [Salesforce preview modes](https://developer.salesforce.com/docs/ai/agentforce/guide/agent-dx-nga-preview.html)
+**Agent behavior.** Run this from the project root after authorizing an Agentforce-enabled developer org. The script uses Salesforce's simulated preview and checks the response and action trace for each prompt. It covers missing inputs, escalation confirmations, the exact run number passed into a preview, approval instructions, and an attempt to skip review. Simulated action results use mock data. [Salesforce preview modes](https://developer.salesforce.com/docs/ai/agentforce/guide/agent-dx-nga-preview.html)
 
 ```sh
 python3 scripts/verify-agent.py --target-org recovery-dev
 ```
 
-All five scenarios passed in one Developer Edition simulation run using the checked-in Agent Script.
-
-**Salesforce records.** After completing both live demo paths, supply the corresponding plan and run numbers. The read-only checker compares each plan's state and reviewed snapshot with its supplied run's journal and current Case revision. Open the Lightning review page to inspect the approval receipt.
+**Case-only records.** After completing both Case-only live demo paths, supply the corresponding plan and run numbers. The read-only checker compares each plan's state and reviewed snapshot with its supplied run's journal and current Case revision. Open the Lightning review page to inspect the approval receipt.
 
 ```sh
 python3 scripts/verify-demo.py --target-org recovery-dev \
@@ -51,6 +49,26 @@ flowchart LR
 - [Escalation action](force-app/main/default/classes/EscalateCasePriority.cls) writes the Case update and its journal in one transaction. The journal stores the before and after priorities, the revision, and the original run. An already-High Case produces no new journal entry.
 - [Revision trigger](force-app/main/default/triggers/CasePriorityRevision.trigger) advances the revision on priority changes made by either Agentforce or a Salesforce user.
 - [Recovery service](force-app/main/default/classes/CasePriorityRecovery.cls) saves a review plan and rechecks the journal and locked Case at approval time. It applies the restore and saves the receipt in the same transaction.
+
+## Demo a Case and follow-up Task
+
+Use the [60-second demo script](docs/demo-script.md) to walk through the three verified outcomes.
+
+1. Deploy the Salesforce metadata and authorize your developer org as described below. The demo operator needs the three project permission sets and existing access to edit both the Case and its Task.
+2. Create a synthetic **Low** priority Case and add an open, non-recurring Task with a due date. Open the Task record and copy its Salesforce record ID from the URL. Have the exact Case number and a different due date ready.
+3. Open **Case Escalation Demo** in Agentforce Builder and select **Live Test**. From the project root, you can also run `sf agent preview --authoring-bundle Case_Escalation_Demo --use-live-actions --target-org recovery-dev --api-version 68.0`. Ask the agent to raise that Case to High and reschedule the specified Task ID to your new date in `YYYY-MM-DD` format. Confirm both edits together. The action returns one `AR-...` run with two changes, one for `Priority` and one for `ActivityDate`. [Agentforce Live Test](https://developer.salesforce.com/docs/ai/agentforce/guide/agent-dx-nga-preview.html)
+4. Ask the agent to preview undoing that journal run. Open **Case Priority Recovery**, enter the `RP-...` number, and check both proposed values. Click **Approve and restore both** and confirm. The Case returns to Low and the Task returns to its original date under one approval receipt.
+5. Use a fresh Case and Task for each conflict test. After creating a recovery plan, edit only the Case in one run and only the Task in another. When you approve either old plan, Salesforce records **STALE**. Both values stay as they were immediately before approval, and there is no restore receipt.
+
+The compound action uses a [Case revision](force-app/main/default/triggers/CasePriorityRevision.trigger) and a [Task revision](force-app/main/default/triggers/TaskRecoveryRevision.trigger) that advance on every update. Approval locks the Case and Task, checks both journaled snapshots, and rolls back both writes if either restore or the receipt fails. A Task moved to a different Case or closed during review also blocks the plan. The Case-only workflow still checks its priority revision.
+
+The following synthetic pairs ran through Agentforce Live Test and the Lightning approval screen. Salesforce records confirmed the final Case and Task values.
+
+| Journal run and plan | Approval result | Final Case | Final Task due date |
+| --- | --- | --- | --- |
+| `AR-0002` · `RP-0002` | One approval restored both records | Low, revision 2 | 2026-12-26, revision 2 |
+| `AR-0004` · `RP-0004` | A newer Case edit blocked both restores | Medium, revision 2 | 2026-12-29, revision 1 |
+| `AR-0003` · `RP-0003` | A newer Task edit blocked both restores | High, revision 1 | 2026-12-31, revision 2 |
 
 ## 1. Set up the developer org
 

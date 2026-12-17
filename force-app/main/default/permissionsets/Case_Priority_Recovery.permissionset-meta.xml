@@ -9,6 +9,16 @@
         <name>Review_Case_Priority_Recovery</name>
     </customPermissions>
     <description>Grants the recovery preview action and approval controller. Case editing and journal access are checked separately.</description>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Case.Compound_Revision__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Task.Compound_Revision__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
     <label>Case Priority Recovery</label>
     <tabSettings>
         <tab>Case_Priority_Recovery_Review</tab>

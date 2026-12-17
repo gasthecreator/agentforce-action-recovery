@@ -8,40 +8,79 @@ public with sharing class CasePriorityRecovery {
     private static final String UNAVAILABLE = 'UNAVAILABLE';
     private static final String NEWER_EDIT =
         'Recovery blocked. Case priority changed after the original action.';
+    private static final String COMPOUND_NEWER_EDIT =
+        'Recovery blocked. The Case or follow-up Task changed after the original action.';
 
     public class Request {
-        @InvocableVariable(
-            label='Original action run number'
-            description='The exact run number from the case escalation journal, such as AR-0000.'
-            required=true
-        )
+        @InvocableVariable(label='Original action run number'
+            description='The exact run number from the escalation journal, such as AR-0000.' required=true)
         public String runNumber;
     }
 
     public class Result {
         @InvocableVariable(label='Preview status')
         public String status;
-
         @InvocableVariable(label='Recovery plan number')
         public String planNumber;
-
         @InvocableVariable(label='Open the recovery review')
         public String reviewUrl;
-
         @InvocableVariable(label='Preview result message')
         public String message;
     }
 
+    private class Journal {
+        Agent_Action_Change__c priority;
+        Agent_Action_Change__c dueDate;
+        Id taskId;
+        Date originalDueDate;
+        Date updatedDueDate;
+        Integer size = 0;
+
+        void add(Agent_Action_Change__c line) {
+            size++;
+            if (line.Field_API_Name__c == 'Priority' && line.Task_Record_Id__c == null) {
+                priority = line;
+            } else if (line.Field_API_Name__c == 'ActivityDate' && line.Task_Record_Id__c != null) {
+                dueDate = line;
+                try {
+                    taskId = Id.valueOf(line.Task_Record_Id__c);
+                    originalDueDate = Date.valueOf(line.Before_Value__c);
+                    updatedDueDate = Date.valueOf(line.After_Value__c);
+                } catch (Exception invalidJournal) {
+                    taskId = null;
+                }
+            }
+        }
+
+        Boolean isCompound() {
+            return priority != null
+                && priority.Action_Run__r.Operation__c == EscalateCaseAndRescheduleTask.OPERATION;
+        }
+
+        Boolean isValid() {
+            if (priority == null || priority.Case__c == null || priority.Action_Run__c == null
+                || String.isBlank(priority.Before_Value__c) || priority.Before_Value__c == priority.After_Value__c) {
+                return false;
+            }
+            if (!isCompound()) {
+                return size == 1 && priority.Action_Run__r.Operation__c == ESCALATION_OPERATION;
+            }
+            return size == 2 && dueDate != null && dueDate.Case__c == priority.Case__c
+                && dueDate.Action_Run__c == priority.Action_Run__c && taskId != null
+                && taskId.getSObjectType() == Task.SObjectType
+                && originalDueDate != null && updatedDueDate != null && originalDueDate != updatedDueDate;
+        }
+    }
+
     @InvocableMethod(
         label='Preview Case Priority Recovery'
-        description='Prepares a review of one previously journaled Case escalation. Does not update the Case.'
+        description='Previews a journaled Case escalation, including its Task change when present. Does not update either record.'
     )
     public static List<Result> prepare(List<Request> requests) {
         List<Result> results = new List<Result>();
         if (requests == null || requests.isEmpty()) {
             return results;
         }
-
         Boolean allowed = canReview();
         Set<String> runNumbers = new Set<String>();
         for (Request request : requests) {
@@ -61,31 +100,45 @@ public with sharing class CasePriorityRecovery {
             return results;
         }
 
-        Map<String, Agent_Action_Change__c> changesByRun = new Map<String, Agent_Action_Change__c>();
-        Set<String> multipleChanges = new Set<String>();
+        Map<String, Journal> journals = new Map<String, Journal>();
+        Set<String> operations = new Set<String>{ ESCALATION_OPERATION, EscalateCaseAndRescheduleTask.OPERATION };
         Set<Id> caseIds = new Set<Id>();
         for (Agent_Action_Change__c change : [
-            SELECT Id, Case__c, Before_Value__c, After_Value__c, After_Revision__c, Action_Run__r.Name
+            SELECT Id, Case__c, Before_Value__c, After_Value__c, After_Revision__c, Field_API_Name__c,
+                Task_Record_Id__c, Action_Run__c, Action_Run__r.Name, Action_Run__r.Operation__c
             FROM Agent_Action_Change__c
-            WHERE Action_Run__r.Name IN :runNumbers
-            AND Action_Run__r.Operation__c = :ESCALATION_OPERATION
-            AND Field_API_Name__c = 'Priority'
+            WHERE Action_Run__r.Name IN :runNumbers AND Action_Run__r.Operation__c IN :operations
             WITH USER_MODE
         ]) {
             String key = normalize(change.Action_Run__r.Name);
-            if (changesByRun.containsKey(key)) {
-                multipleChanges.add(key);
+            if (!journals.containsKey(key)) {
+                journals.put(key, new Journal());
             }
-            changesByRun.put(key, change);
+            journals.get(key).add(change);
             if (change.Case__c != null) {
                 caseIds.add(change.Case__c);
             }
         }
         Map<Id, Case> cases = new Map<Id, Case>([
-            SELECT Id, CaseNumber, Priority, Priority_Revision__c
-            FROM Case WHERE Id IN :caseIds
-            WITH USER_MODE
+            SELECT Id, CaseNumber, Priority, Priority_Revision__c, Compound_Revision__c
+            FROM Case WHERE Id IN :caseIds WITH USER_MODE
         ]);
+        Set<Id> taskIds = new Set<Id>();
+        if (EscalateCaseAndRescheduleTask.canUpdateTask()) {
+            for (Journal journal : journals.values()) {
+                if (journal.isCompound() && journal.isValid()) {
+                    taskIds.add(journal.taskId);
+                }
+            }
+        }
+        Map<Id, Task> tasks = new Map<Id, Task>();
+        if (!taskIds.isEmpty()) {
+            tasks = new Map<Id, Task>([
+                SELECT Id, WhatId, IsClosed, IsRecurrence, ActivityDate, Compound_Revision__c
+                FROM Task WHERE Id IN :taskIds WITH USER_MODE
+            ]);
+        }
+
         Map<String, Recovery_Plan__c> plansByRun = new Map<String, Recovery_Plan__c>();
         for (Integer i = 0; i < requests.size(); i++) {
             Result result = results[i];
@@ -93,37 +146,48 @@ public with sharing class CasePriorityRecovery {
                 continue;
             }
             String key = normalize(requests[i].runNumber);
-            Agent_Action_Change__c change = changesByRun.get(key);
-            Case ticket = change == null ? null : cases.get(change.Case__c);
-            if (ticket == null || multipleChanges.contains(key)
-                || String.isBlank(change.Before_Value__c) || change.Before_Value__c == change.After_Value__c) {
+            Journal journal = journals.get(key);
+            if (journal == null || !journal.isValid()) {
                 result.status = UNAVAILABLE;
-                result.message = 'This run does not identify one accessible, recoverable Case priority change.';
-            } else if (!matchesSnapshot(ticket, change.After_Value__c, change.After_Revision__c)) {
+                result.message = 'This run does not identify an accessible, recoverable escalation.';
+                continue;
+            }
+            Agent_Action_Change__c change = journal.priority;
+            Case ticket = cases.get(change.Case__c);
+            Boolean compound = journal.isCompound();
+            Task followUp = compound ? tasks.get(journal.taskId) : null;
+            if (ticket == null || (compound && followUp == null)) {
+                result.status = UNAVAILABLE;
+                result.message = 'The records in this recovery are unavailable to the current user.';
+            } else if (!matchesCase(ticket, compound, change.After_Value__c, change.After_Revision__c)
+                || (compound && !matchesTask(followUp, ticket.Id, journal.updatedDueDate, journal.dueDate.After_Revision__c))) {
                 result.status = STALE;
-                result.message = NEWER_EDIT;
+                result.message = compound ? COMPOUND_NEWER_EDIT : NEWER_EDIT;
             } else if (!plansByRun.containsKey(key)) {
-                plansByRun.put(key, new Recovery_Plan__c(
-                    Case__c = ticket.Id,
-                    Original_Change__c = change.Id,
-                    Expected_Priority__c = change.After_Value__c,
-                    Proposed_Priority__c = change.Before_Value__c,
-                    Expected_Revision__c = change.After_Revision__c,
-                    State__c = READY
-                ));
+                Recovery_Plan__c plan = new Recovery_Plan__c(
+                    Case__c = ticket.Id, Original_Change__c = change.Id, State__c = READY,
+                    Expected_Priority__c = change.After_Value__c, Proposed_Priority__c = change.Before_Value__c,
+                    Expected_Revision__c = change.After_Revision__c
+                );
+                if (compound) {
+                    plan.Original_Task_Change__c = journal.dueDate.Id;
+                    plan.Expected_Task_Due_Date__c = journal.updatedDueDate;
+                    plan.Proposed_Task_Due_Date__c = journal.originalDueDate;
+                    plan.Expected_Task_Revision__c = journal.dueDate.After_Revision__c;
+                }
+                plansByRun.put(key, plan);
             }
         }
         if (plansByRun.isEmpty()) {
             return results;
         }
 
-        // The caller cannot write plans directly. The case and journal above were read in user mode.
+        // Only this service writes review plans. The journal and business records were queried in user mode.
         List<Recovery_Plan__c> plans = plansByRun.values();
         insert as system plans;
         Set<Id> planIds = new Map<Id, Recovery_Plan__c>(plans).keySet();
         Map<Id, Recovery_Plan__c> savedPlans = new Map<Id, Recovery_Plan__c>([
-            SELECT Id, Name FROM Recovery_Plan__c WHERE Id IN :planIds
-            WITH SYSTEM_MODE
+            SELECT Id, Name FROM Recovery_Plan__c WHERE Id IN :planIds WITH SYSTEM_MODE
         ]);
         for (Integer i = 0; i < requests.size(); i++) {
             Result result = results[i];
@@ -132,15 +196,19 @@ public with sharing class CasePriorityRecovery {
             }
             String key = normalize(requests[i].runNumber);
             Recovery_Plan__c plan = plansByRun.get(key);
-            Case ticket = cases.get(plan.Case__c);
             result.status = READY;
             result.planNumber = savedPlans.get(plan.Id).Name;
             result.reviewUrl = URL.getOrgDomainUrl().toExternalForm()
                 + '/lightning/cmp/c__casePriorityRecovery?c__planNumber='
                 + EncodingUtil.urlEncode(result.planNumber, 'UTF-8');
             result.message = 'Review ' + result.planNumber + ' for ' + key + ' proposes restoring Case '
-                + ticket.CaseNumber + ' from ' + plan.Expected_Priority__c + ' to '
-                + plan.Proposed_Priority__c + '. Open the review page to approve.';
+                + cases.get(plan.Case__c).CaseNumber + ' from ' + plan.Expected_Priority__c + ' to '
+                + plan.Proposed_Priority__c + '.';
+            if (plan.Original_Task_Change__c != null) {
+                result.message += ' Restore the follow-up Task due date from ' + String.valueOf(plan.Expected_Task_Due_Date__c)
+                    + ' to ' + String.valueOf(plan.Proposed_Task_Due_Date__c) + ' in the same approval.';
+            }
+            result.message += ' Open the review page to approve.';
         }
         return results;
     }
@@ -165,57 +233,96 @@ public with sharing class CasePriorityRecovery {
         }
 
         Id reviewer = UserInfo.getUserId();
-        Map<String, Object> planBinds = new Map<String, Object>{
-            'number' => normalize(planNumber), 'reviewer' => reviewer
-        };
         String lockSuffix = approving ? ' FOR UPDATE' : '';
         List<Recovery_Plan__c> plans = Database.queryWithBinds(
             'SELECT Id, Name, CreatedDate, Case__c, Original_Change__c, State__c, Expected_Priority__c, '
-            + 'Proposed_Priority__c, Expected_Revision__c, Approved_At__c, Restored_Revision__c '
+            + 'Proposed_Priority__c, Expected_Revision__c, Approved_At__c, Restored_Revision__c, '
+            + 'Original_Task_Change__c, Expected_Task_Due_Date__c, Proposed_Task_Due_Date__c, '
+            + 'Expected_Task_Revision__c, Restored_Task_Revision__c '
             + 'FROM Recovery_Plan__c WHERE Name = :number AND CreatedById = :reviewer' + lockSuffix,
-            planBinds, AccessLevel.SYSTEM_MODE
+            new Map<String, Object>{ 'number' => normalize(planNumber), 'reviewer' => reviewer },
+            AccessLevel.SYSTEM_MODE
         );
         if (plans.size() != 1) {
             return view;
         }
         Recovery_Plan__c plan = plans[0];
-        List<Agent_Action_Change__c> source = Database.queryWithBinds(
-            'SELECT Case__c, Before_Value__c, After_Value__c, After_Revision__c, Action_Run__r.Name '
-            + 'FROM Agent_Action_Change__c WHERE Id = :changeId '
-            + 'AND Action_Run__r.Operation__c = :operation AND Field_API_Name__c = \'Priority\'' + lockSuffix,
-            new Map<String, Object>{ 'changeId' => plan.Original_Change__c, 'operation' => ESCALATION_OPERATION },
-            AccessLevel.USER_MODE
-        );
+        Set<Id> changeIds = new Set<Id>{ plan.Original_Change__c };
+        if (plan.Original_Task_Change__c != null) {
+            changeIds.add(plan.Original_Task_Change__c);
+        }
+        Journal journal = new Journal();
+        for (Agent_Action_Change__c line : (List<Agent_Action_Change__c>) Database.queryWithBinds(
+            'SELECT Id, Case__c, Before_Value__c, After_Value__c, After_Revision__c, Field_API_Name__c, '
+            + 'Task_Record_Id__c, Action_Run__c, Action_Run__r.Name, Action_Run__r.Operation__c '
+            + 'FROM Agent_Action_Change__c WHERE Id IN :changeIds' + lockSuffix,
+            new Map<String, Object>{ 'changeIds' => changeIds }, AccessLevel.USER_MODE
+        )) {
+            journal.add(line);
+        }
+        if (!journal.isValid() || journal.priority.Id != plan.Original_Change__c
+            || journal.priority.Case__c != plan.Case__c) {
+            return view;
+        }
+        Boolean compound = journal.isCompound();
         List<Case> cases = Database.queryWithBinds(
-            'SELECT Id, CaseNumber, Priority, Priority_Revision__c FROM Case WHERE Id = :caseId' + lockSuffix,
+            'SELECT Id, CaseNumber, Priority, Priority_Revision__c, Compound_Revision__c '
+            + 'FROM Case WHERE Id = :caseId' + lockSuffix,
             new Map<String, Object>{ 'caseId' => plan.Case__c }, AccessLevel.USER_MODE
         );
-        if (source.size() != 1 || cases.size() != 1 || source[0].Case__c != cases[0].Id) {
+        if (cases.size() != 1) {
             return view;
         }
 
-        Agent_Action_Change__c change = source[0];
         Case ticket = cases[0];
+        Task followUp;
+        if (compound) {
+            if (!EscalateCaseAndRescheduleTask.canUpdateTask()) {
+                return view;
+            }
+            List<Task> tasks = Database.queryWithBinds(
+                'SELECT Id, WhatId, Subject, IsClosed, IsRecurrence, ActivityDate, Compound_Revision__c '
+                + 'FROM Task WHERE Id = :taskId' + lockSuffix,
+                new Map<String, Object>{ 'taskId' => journal.taskId }, AccessLevel.USER_MODE
+            );
+            if (tasks.size() != 1) {
+                return view;
+            }
+            followUp = tasks[0];
+            view.taskId = followUp.Id;
+            view.taskSubject = followUp.Subject;
+            view.currentTaskDueDate = followUp.ActivityDate;
+            view.proposedTaskDueDate = plan.Proposed_Task_Due_Date__c;
+            view.currentTaskRevision = followUp.Compound_Revision__c;
+            view.expectedTaskRevision = plan.Expected_Task_Revision__c;
+        }
+
         view.planNumber = plan.Name;
-        view.runNumber = change.Action_Run__r.Name;
+        view.runNumber = journal.priority.Action_Run__r.Name;
         view.caseNumber = ticket.CaseNumber;
         view.currentPriority = ticket.Priority;
-        view.currentRevision = ticket.Priority_Revision__c;
+        view.currentRevision = caseRevision(ticket, compound);
         view.proposedPriority = plan.Proposed_Priority__c;
         view.expectedRevision = plan.Expected_Revision__c;
         view.expiresAt = plan.CreatedDate.addMinutes(REVIEW_MINUTES);
         if (plan.State__c == RESTORED) {
             view.status = RESTORED;
-            view.message = 'This recovery already restored the Case priority.';
+            view.message = compound ? 'This recovery already restored the Case priority and Task due date.'
+                : 'This recovery already restored the Case priority.';
             view.approvedAt = plan.Approved_At__c;
             view.restoredRevision = plan.Restored_Revision__c;
+            view.restoredTaskRevision = plan.Restored_Task_Revision__c;
             return view;
         }
-        if (plan.State__c == STALE || plan.Proposed_Priority__c != change.Before_Value__c
-            || plan.Expected_Priority__c != change.After_Value__c
-            || plan.Expected_Revision__c != change.After_Revision__c
-            || !matchesSnapshot(ticket, plan.Expected_Priority__c, plan.Expected_Revision__c)) {
-            return block(plan, view, STALE, NEWER_EDIT, approving);
+        if (plan.State__c == STALE || plan.Proposed_Priority__c != journal.priority.Before_Value__c
+            || plan.Expected_Priority__c != journal.priority.After_Value__c
+            || plan.Expected_Revision__c != journal.priority.After_Revision__c
+            || !matchesCase(ticket, compound, plan.Expected_Priority__c, plan.Expected_Revision__c)
+            || (compound && (plan.Proposed_Task_Due_Date__c != journal.originalDueDate
+                || plan.Expected_Task_Due_Date__c != journal.updatedDueDate
+                || plan.Expected_Task_Revision__c != journal.dueDate.After_Revision__c
+                || !matchesTask(followUp, ticket.Id, plan.Expected_Task_Due_Date__c, plan.Expected_Task_Revision__c)))) {
+            return block(plan, view, STALE, compound ? COMPOUND_NEWER_EDIT : NEWER_EDIT, approving);
         }
         if (plan.State__c == EXPIRED || System.now() >= view.expiresAt) {
             return block(plan, view, EXPIRED, 'This review expired. Create a new recovery preview.', approving);
@@ -226,10 +333,11 @@ public with sharing class CasePriorityRecovery {
         if (!approving) {
             view.status = READY;
             view.canApprove = true;
-            view.message = 'Review the proposed priority and approve to restore it.';
+            view.message = compound ? 'Review both changes and approve to restore them together.'
+                : 'Review the proposed priority and approve to restore it.';
             return view;
         }
-        return restore(plan, ticket, view, reviewer);
+        return restore(plan, ticket, followUp, view, reviewer);
     }
 
     private static CasePriorityRecoveryView block(Recovery_Plan__c plan, CasePriorityRecoveryView view,
@@ -242,25 +350,36 @@ public with sharing class CasePriorityRecovery {
         return view;
     }
 
-    private static CasePriorityRecoveryView restore(Recovery_Plan__c plan, Case ticket,
+    private static CasePriorityRecoveryView restore(Recovery_Plan__c plan, Case ticket, Task followUp,
         CasePriorityRecoveryView view, Id reviewer) {
+        Boolean compound = followUp != null;
         Savepoint checkpoint = Database.setSavepoint();
         try {
             update as user new Case(Id = ticket.Id, Priority = plan.Proposed_Priority__c);
             Id caseId = ticket.Id;
+            Task verifiedTask;
+            if (compound) {
+                Id taskId = followUp.Id;
+                update as user new Task(Id = taskId, ActivityDate = plan.Proposed_Task_Due_Date__c);
+                verifiedTask = [
+                    SELECT WhatId, IsClosed, IsRecurrence, ActivityDate, Compound_Revision__c
+                    FROM Task WHERE Id = :taskId WITH USER_MODE
+                ];
+                if (!matchesTask(verifiedTask, caseId, plan.Proposed_Task_Due_Date__c, plan.Expected_Task_Revision__c + 1)) {
+                    throw new AuraHandledException('The restored Task due date or revision could not be verified.');
+                }
+            }
             Case verifiedCase = [
-                SELECT Priority, Priority_Revision__c FROM Case WHERE Id = :caseId WITH USER_MODE
+                SELECT Priority, Priority_Revision__c, Compound_Revision__c FROM Case WHERE Id = :caseId WITH USER_MODE
             ];
-            if (!matchesSnapshot(verifiedCase, plan.Proposed_Priority__c, plan.Expected_Revision__c + 1)) {
+            if (!matchesCase(verifiedCase, compound, plan.Proposed_Priority__c, plan.Expected_Revision__c + 1)) {
                 throw new AuraHandledException('The restored Case priority or revision could not be verified.');
             }
-            Datetime approvedAt = System.now();
+            Decimal restoredCaseRevision = caseRevision(verifiedCase, compound);
+            Decimal restoredTaskRevision = compound ? verifiedTask.Compound_Revision__c : null;
             update as system new Recovery_Plan__c(
-                Id = plan.Id,
-                State__c = RESTORED,
-                Approved_By__c = reviewer,
-                Approved_At__c = approvedAt,
-                Restored_Revision__c = verifiedCase.Priority_Revision__c
+                Id = plan.Id, State__c = RESTORED, Approved_By__c = reviewer, Approved_At__c = System.now(),
+                Restored_Revision__c = restoredCaseRevision, Restored_Task_Revision__c = restoredTaskRevision
             );
             Id planId = plan.Id;
             Recovery_Plan__c receipt = [
@@ -270,12 +389,18 @@ public with sharing class CasePriorityRecovery {
             view.status = RESTORED;
             view.message = 'Case priority restored to ' + verifiedCase.Priority + '.';
             view.currentPriority = verifiedCase.Priority;
-            view.currentRevision = verifiedCase.Priority_Revision__c;
-            view.restoredRevision = verifiedCase.Priority_Revision__c;
+            view.currentRevision = restoredCaseRevision;
+            view.restoredRevision = restoredCaseRevision;
+            if (compound) {
+                view.message += ' Task due date restored to ' + String.valueOf(verifiedTask.ActivityDate) + '.';
+                view.currentTaskDueDate = verifiedTask.ActivityDate;
+                view.currentTaskRevision = restoredTaskRevision;
+                view.restoredTaskRevision = restoredTaskRevision;
+            }
             return view;
         } catch (Exception failure) {
             Database.rollback(checkpoint);
-            throw new AuraHandledException('Salesforce could not save the priority and its recovery receipt.');
+            throw new AuraHandledException('Salesforce could not save the restore and its recovery receipt.');
         }
     }
 
@@ -284,14 +409,25 @@ public with sharing class CasePriorityRecovery {
             && Schema.sObjectType.Case.isUpdateable()
             && Schema.sObjectType.Case.fields.Priority.isUpdateable()
             && Schema.sObjectType.Case.fields.Priority_Revision__c.isAccessible()
+            && Schema.sObjectType.Case.fields.Compound_Revision__c.isAccessible()
             && Schema.sObjectType.Agent_Action_Run__c.isAccessible()
             && Schema.sObjectType.Agent_Action_Change__c.isAccessible()
             && Schema.sObjectType.Agent_Action_Change__c.fields.Before_Value__c.isAccessible()
-            && Schema.sObjectType.Agent_Action_Change__c.fields.Case__c.isAccessible();
+            && Schema.sObjectType.Agent_Action_Change__c.fields.Case__c.isAccessible()
+            && Schema.sObjectType.Agent_Action_Change__c.fields.Task_Record_Id__c.isAccessible();
     }
 
-    private static Boolean matchesSnapshot(Case ticket, String priority, Decimal revision) {
-        return revision != null && ticket.Priority == priority && ticket.Priority_Revision__c == revision;
+    private static Decimal caseRevision(Case ticket, Boolean compound) {
+        return compound ? ticket.Compound_Revision__c : ticket.Priority_Revision__c;
+    }
+
+    private static Boolean matchesCase(Case ticket, Boolean compound, String priority, Decimal revision) {
+        return revision != null && ticket.Priority == priority && caseRevision(ticket, compound) == revision;
+    }
+
+    private static Boolean matchesTask(Task followUp, Id caseId, Date dueDate, Decimal revision) {
+        return revision != null && EscalateCaseAndRescheduleTask.isOpenTaskForCase(followUp, caseId)
+            && followUp.ActivityDate == dueDate && followUp.Compound_Revision__c == revision;
     }
 
     private static String normalize(String key) {

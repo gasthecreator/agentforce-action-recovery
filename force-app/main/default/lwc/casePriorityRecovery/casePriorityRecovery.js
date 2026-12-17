@@ -24,6 +24,14 @@ export default class CasePriorityRecovery extends LightningElement {
         return this.busy || !this.planInput.trim();
     }
 
+    get approveLabel() {
+        return this.review?.taskId ? 'Approve and restore both' : 'Approve and restore priority';
+    }
+
+    get taskUrl() {
+        return this.review?.taskId ? `/lightning/r/Task/${this.review.taskId}/view` : undefined;
+    }
+
     handlePlanInput(event) {
         this.planInput = event.target.value;
     }
@@ -68,9 +76,13 @@ export default class CasePriorityRecovery extends LightningElement {
         this.busy = true;
         this.error = undefined;
         try {
+            const priorityChange = `Restore Case ${review.caseNumber} from ${review.currentPriority} to ${review.proposedPriority}`;
+            const taskChange = review.taskId
+                ? ` and its Task due date from ${review.currentTaskDueDate} to ${review.proposedTaskDueDate}`
+                : '';
             const confirmed = await LightningConfirm.open({
-                label: 'Approve Case priority recovery',
-                message: `Restore Case ${review.caseNumber} from ${review.currentPriority} to ${review.proposedPriority} using plan ${review.planNumber}?`
+                label: this.approveLabel,
+                message: `${priorityChange}${taskChange} using plan ${review.planNumber}?`
             });
             if (confirmed && this.planNumber === review.planNumber) {
                 const receipt = await approveRecovery({ planNumber: review.planNumber });
