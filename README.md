@@ -1,17 +1,26 @@
 # Agentforce Action Recovery
 
-Agentforce Action Recovery is a Salesforce Developer Edition prototype for reversing an agent's Case escalation. An escalation can change the Case priority on its own or also reschedule its follow-up Task. Agentforce prepares one recovery plan from the original journal. A reviewer approves it in Lightning. For a combined action, Apex checks both records before restoring either one.
+Agentforce Action Recovery is a Salesforce Developer Edition prototype for reversing an agent's Case escalation. An escalation can change the Case priority on its own or also reschedule its follow-up Task. Agentforce prepares one recovery plan from the original journal. The requester submits it in Lightning to a different, authorized supervisor. For a combined action, Apex checks both records before restoring either one.
+
+## Verified live supervisor handoff
+
+Version 2 ran with two distinct users on synthetic Cases and Tasks in Developer Edition. Agentforce prepared both plans in Live Test, and the requester submitted them in Lightning. A direct self-approval attempt was denied on both plans. The assigned Standard User supervisor opened the same plans in a separate Salesforce session.
+
+| Journal run and plan | Supervisor outcome | Saved records |
+| --- | --- | --- |
+| `AR-0005` · `RP-0005` | One approval restored both records. The receipt identified the assigned supervisor and recorded both restored revisions. | Case Low (revision 2), Task due 2026-12-27 (revision 2) |
+| `AR-0006` · `RP-0006` | A Task due-date edit after submission blocked approval of the entire plan. The plan recorded **STALE**. | Case High (revision 1), Task kept the newer 2027-01-01 due date (revision 2) |
 
 ## Verified demo
 
-Both scenarios ran on synthetic Cases in Agentforce Builder's **Live Test** and the Salesforce recovery screen. Salesforce records confirmed the final Case values, revisions, and plan states.
+Both scenarios ran on synthetic Cases in Agentforce Builder's **Live Test** and the Salesforce recovery screen before independent approval was added. Salesforce records confirmed the final Case values, revisions, and plan states.
 
 | Original run and review plan | What happened | Verified result |
 | --- | --- | --- |
 | `AR-0000` · `RP-0000` · Case `00001034` | The plan proposed High → Low at revision 1. A canceled approval left the Case at High, revision 1. With that same plan still open, separate Salesforce edits changed priority High → Medium → High. | Apex rejected the stale approval. The plan recorded **STALE**, and the Case stayed **High at revision 3**. |
 | `AR-0001` · `RP-0001` · Case `00001035` | A separate escalation changed Low → High at revision 1. The reviewer opened an eligible plan and confirmed the restore. | Salesforce restored the Case to **Low at revision 2**. The plan recorded **RESTORED** with an approval receipt. |
 
-Both original escalation journal rows remained intact. **All 13 Apex tests passed** in the Developer Edition, covering Case-only and compound escalations and recoveries, including intervening edits, replayed approvals, expired reviews, and plan ownership.
+Both original escalation journal rows remained intact. **All 14 Apex tests passed** in Developer Edition, including independent approval by a standard user, self-approval denial, and newer edits while a plan was awaiting approval.
 
 To show the recorded outcomes, open **Case Priority Recovery** from the App Launcher and look up `RP-0000` and `RP-0001`. Use fresh synthetic Cases to repeat the workflow from the beginning.
 
@@ -24,6 +33,8 @@ The [Agent Script](agentforce/main/default/aiAuthoringBundles/Case_Escalation_De
 ```sh
 python3 scripts/verify-agent.py --target-org recovery-dev
 ```
+
+All nine simulation checks passed, including the requester's handoff and the response to an attempt at self-approval.
 
 **Case-only records.** After completing both Case-only live demo paths, supply the corresponding plan and run numbers. The read-only checker compares each plan's state and reviewed snapshot with its supplied run's journal and current Case revision. Open the Lightning review page to inspect the approval receipt.
 
@@ -40,7 +51,8 @@ The example numbers belong to the original synthetic demo. For a new run, use yo
 flowchart LR
     A["Agentforce escalates a Case"] --> B["Apex saves the change and its journal"]
     B --> C["Agentforce prepares a recovery plan"]
-    C --> D["Reviewer approves in Lightning"]
+    C --> H["Requester assigns a supervisor in Lightning"]
+    H --> D["Assigned supervisor approves"]
     D --> E{"Does the reviewed revision still match?"}
     E -->|Yes| F["Restore priority and save the receipt"]
     E -->|No| G["Block recovery and preserve the newer edit"]
@@ -52,17 +64,17 @@ flowchart LR
 
 ## Demo a Case and follow-up Task
 
-Use the [60-second demo script](docs/demo-script.md) to walk through the three verified outcomes.
+Use the [60-second demo script](docs/demo-script.md) to walk through the two verified supervisor outcomes.
 
 1. Deploy the Salesforce metadata and authorize your developer org as described below. The demo operator needs the three project permission sets and existing access to edit both the Case and its Task.
-2. Create a synthetic **Low** priority Case and add an open, non-recurring Task with a due date. Open the Task record and copy its Salesforce record ID from the URL. Have the exact Case number and a different due date ready.
+2. Create a synthetic **Low** priority Case and add an open, non-recurring Task with a due date. Open the Task record and copy its Salesforce record ID from the URL. Have the exact Case number and a different due date ready. Give the requester and supervisor the access described under [Preview and approve a recovery](#preview-and-approve-a-recovery).
 3. Open **Case Escalation Demo** in Agentforce Builder and select **Live Test**. From the project root, you can also run `sf agent preview --authoring-bundle Case_Escalation_Demo --use-live-actions --target-org recovery-dev --api-version 68.0`. Ask the agent to raise that Case to High and reschedule the specified Task ID to your new date in `YYYY-MM-DD` format. Confirm both edits together. The action returns one `AR-...` run with two changes, one for `Priority` and one for `ActivityDate`. [Agentforce Live Test](https://developer.salesforce.com/docs/ai/agentforce/guide/agent-dx-nga-preview.html)
-4. Ask the agent to preview undoing that journal run. Open **Case Priority Recovery**, enter the `RP-...` number, and check both proposed values. Click **Approve and restore both** and confirm. The Case returns to Low and the Task returns to its original date under one approval receipt.
-5. Use a fresh Case and Task for each conflict test. After creating a recovery plan, edit only the Case in one run and only the Task in another. When you approve either old plan, Salesforce records **STALE**. Both values stay as they were immediately before approval, and there is no restore receipt.
+4. Ask the agent to preview undoing that journal run. In **Case Priority Recovery**, open the returned `RP-...` plan and check both proposed values. Enter the supervisor's Salesforce username and submit the plan. Give the supervisor the plan number. From the supervisor's account, open the plan, click **Approve and restore both**, and confirm. The Case returns to Low and the Task returns to its original date under one approval receipt.
+5. Use a fresh Case and Task for each conflict test. After submitting a recovery plan, edit only the Case in one run and only the Task in another. When the supervisor attempts approval, Salesforce records **STALE**. Both values stay as they were immediately before approval, and there is no restore receipt.
 
 The compound action uses a [Case revision](force-app/main/default/triggers/CasePriorityRevision.trigger) and a [Task revision](force-app/main/default/triggers/TaskRecoveryRevision.trigger) that advance on every update. Approval locks the Case and Task, checks both journaled snapshots, and rolls back both writes if either restore or the receipt fails. A Task moved to a different Case or closed during review also blocks the plan. The Case-only workflow still checks its priority revision.
 
-The following synthetic pairs ran through Agentforce Live Test and the Lightning approval screen. Salesforce records confirmed the final Case and Task values.
+The following synthetic pairs ran through Agentforce Live Test and the Lightning approval screen before independent approval was added. Salesforce records confirmed the final Case and Task values.
 
 | Journal run and plan | Approval result | Final Case | Final Task due date |
 | --- | --- | --- | --- |
@@ -141,13 +153,19 @@ If the action says permission is missing, check **Setup → Permission Sets → 
 
 The demo agent is saved as a draft in Agentforce Builder for Live Test.
 
-## Preview and approve a priority recovery
+## Preview and approve a recovery
 
-Assign **Case Priority Recovery** to operators who may prepare and approve a recovery, alongside the journal access and Case permissions they need. Give the Employee Agent a **Case Priority Recovery** subagent with the **Preview Case Priority Recovery** Apex action. Keep the approval method on the Lightning review screen. In Live Test, ask `Preview undoing the Case priority change from journal run AR-0000.` For a fresh test, use the run number returned by your escalation.
+Give the requester and supervisor **Case Priority Recovery** and **Case Priority Journal Read**, along with their normal Case and Task permissions. Assign **Case Recovery Supervisor** directly to the designated supervisor. Two distinct Salesforce users are required to complete the workflow.
 
-Open **Case Priority Recovery** in the App Launcher, enter the returned `RP-...` plan number, and click **Open plan**. The page shows the Case, original run, current priority and revision, and proposed priority. The reviewer who created the plan can click **Approve and restore priority**, then confirm. A pending plan expires after 15 minutes. Approval rechecks the original journal and locks the Case before comparing the current priority and revision with the reviewed values. The Case update and approval receipt commit together.
+Give the Employee Agent a **Case Priority Recovery** subagent with the **Preview Case Priority Recovery** Apex action. In Live Test, ask to preview undoing the journal run returned by your escalation. The preview prepares the plan without changing the Case or Task.
 
-To exercise the conflict check on a synthetic Case, leave an eligible plan open and change the Case's priority in a separate session. Change it back to the same value to verify that the newer priority revision still blocks the old plan. Approve the old plan and check that the page reports **Recovery blocked**. The Case retains the newer revision. An eligible recovery on a fresh synthetic Case restores the recorded previous priority and creates one approval receipt.
+1. As the requester, open **Case Priority Recovery** from the App Launcher and enter the plan number. Review the proposed changes, enter the supervisor's Salesforce username, and select **Submit for supervisor review**.
+2. Give the plan number to the assigned supervisor. The supervisor opens it from their own Salesforce session and reviews the same changes in Lightning. The page shows the requester and submission details.
+3. The supervisor selects **Approve and restore priority** or **Approve and restore both**, then confirms. Apex checks the supervisor's permission and assignment, locks the records, and verifies the original journal and revisions. The receipt records who approved and which revisions were restored.
+
+A plan expires 15 minutes after the preview. The requester cannot approve their own plan even if they hold the supervisor permission. Assigned supervisors must have access to the underlying Case and Task through normal Salesforce permissions. The review screen gives them access to that plan without sharing the original journal records.
+
+To exercise the conflict check, submit a plan and edit one of its records before the supervisor approves. An edit that returns a tracked value to the previewed value still advances its revision. When the supervisor attempts approval, the page reports **Recovery blocked** and preserves the newer work.
 
 In the original demo org, the queries below reproduce the recorded evidence. For a fresh test, use your own Case, run, and plan numbers.
 

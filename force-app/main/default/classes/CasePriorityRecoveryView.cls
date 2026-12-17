@@ -2,6 +2,7 @@ public class CasePriorityRecoveryView {
     @AuraEnabled public String status { get; set; }
     @AuraEnabled public String message { get; set; }
     @AuraEnabled public Boolean canApprove { get; set; }
+    @AuraEnabled public Boolean canSubmit { get; set; }
     @AuraEnabled public String planNumber { get; set; }
     @AuraEnabled public String runNumber { get; set; }
     @AuraEnabled public String caseNumber { get; set; }
@@ -18,5 +19,9 @@ public class CasePriorityRecoveryView {
     @AuraEnabled public Decimal expectedTaskRevision { get; set; }
     @AuraEnabled public Decimal restoredTaskRevision { get; set; }
     @AuraEnabled public Datetime expiresAt { get; set; }
+    @AuraEnabled public String requestedBy { get; set; }
+    @AuraEnabled public String assignedReviewer { get; set; }
+    @AuraEnabled public Datetime submittedAt { get; set; }
+    @AuraEnabled public String approvedBy { get; set; }
     @AuraEnabled public Datetime approvedAt { get; set; }
 }

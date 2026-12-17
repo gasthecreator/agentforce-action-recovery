@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PermissionSet xmlns="http://soap.sforce.com/2006/04/metadata">
+    <customPermissions>
+        <enabled>true</enabled>
+        <name>Approve_Assigned_Case_Recovery</name>
+    </customPermissions>
+    <description>Approves assigned recovery plans. Requires the standard recovery and journal permissions and access to the Case and Task.</description>
+    <label>Case Recovery Supervisor</label>
+</PermissionSet>

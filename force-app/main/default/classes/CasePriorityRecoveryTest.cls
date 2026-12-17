@@ -2,19 +2,29 @@
 private class CasePriorityRecoveryTest {
     @TestSetup
     static void createReviewers() {
-        List<User> users = new List<User>{ fixtureUser('recvone'), fixtureUser('recvtwo') };
+        Id adminProfile = UserInfo.getProfileId();
+        Id standardProfile = [SELECT Id FROM Profile WHERE Name = 'Standard User' WITH SYSTEM_MODE LIMIT 1].Id;
+        List<User> users = new List<User>{
+            fixtureUser('recvone', adminProfile), fixtureUser('recvtwo', adminProfile),
+            fixtureUser('recvoth', adminProfile), fixtureUser('recvbase', adminProfile),
+            fixtureUser('recvstd', standardProfile)
+        };
         Set<String> names = new Set<String>{
-            'Case_Priority_Escalation', 'Case_Priority_Journal_Read', 'Case_Priority_Recovery'
+            'Case_Priority_Escalation', 'Case_Priority_Journal_Read', 'Case_Priority_Recovery', 'Case_Recovery_Supervisor'
         };
         List<PermissionSet> permissions = [
-            SELECT Id FROM PermissionSet WHERE Name IN :names AND IsOwnedByProfile = false WITH SYSTEM_MODE
+            SELECT Id, Name FROM PermissionSet WHERE Name IN :names AND IsOwnedByProfile = false WITH SYSTEM_MODE
         ];
-        System.assertEquals(3, permissions.size(), 'Install the three Case escalation and recovery permission sets.');
+        System.assertEquals(4, permissions.size(), 'Install the escalation and recovery permission sets.');
         System.runAs(new User(Id = UserInfo.getUserId())) {
             insert as system users;
             List<PermissionSetAssignment> grants = new List<PermissionSetAssignment>();
             for (User reviewer : users) {
                 for (PermissionSet permission : permissions) {
+                    if ((permission.Name == 'Case_Recovery_Supervisor' && reviewer.Alias == 'recvbase')
+                        || (permission.Name == 'Case_Priority_Escalation' && reviewer.Alias != 'recvone')) {
+                        continue;
+                    }
                     grants.add(new PermissionSetAssignment(AssigneeId = reviewer.Id, PermissionSetId = permission.Id));
                 }
             }
@@ -34,12 +44,16 @@ private class CasePriorityRecoveryTest {
             System.assertEquals('READY', preview.status);
             System.assert(preview.reviewUrl.endsWith(preview.planNumber));
             CasePriorityRecoveryView review = CasePriorityRecovery.loadReview(preview.planNumber);
-            System.assertEquals(true, review.canApprove);
+            System.assertEquals(false, review.canApprove);
+            System.assertEquals(true, review.canSubmit);
             System.assertEquals(run, review.runNumber);
             System.assertEquals('Low', review.proposedPriority);
             assertPriority(demo.Id, 'High', 1);
-            CasePriorityRecoveryView approved = CasePriorityRecovery.approveRecovery(preview.planNumber);
-            CasePriorityRecoveryView repeat = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            User supervisor = reviewer('recvtwo');
+            submit(preview.planNumber, supervisor);
+            assertPriority(demo.Id, 'High', 1);
+            CasePriorityRecoveryView approved = approveAs(preview.planNumber, supervisor);
+            CasePriorityRecoveryView repeat = approveAs(preview.planNumber, supervisor);
             Test.stopTest();
 
             System.assertEquals('RESTORED', approved.status);
@@ -52,7 +66,7 @@ private class CasePriorityRecoveryTest {
                 SELECT Approved_By__c, Approved_At__c FROM Recovery_Plan__c
                 WHERE Name = :planNumber WITH SYSTEM_MODE
             ];
-            System.assertEquals(actor, receipt.Approved_By__c);
+            System.assertEquals(supervisor.Id, receipt.Approved_By__c);
             System.assertEquals(approved.approvedAt, receipt.Approved_At__c);
             System.assertEquals(1, [SELECT count() FROM Agent_Action_Change__c WITH SYSTEM_MODE]);
         }
@@ -65,11 +79,13 @@ private class CasePriorityRecoveryTest {
             String run = escalate(demo);
             CasePriorityRecovery.Result preview = prepare(run);
             System.assertEquals('READY', preview.status);
+            User supervisor = reviewer('recvtwo');
+            submit(preview.planNumber, supervisor);
 
             update as user new Case(Id = demo.Id, Priority = 'Medium');
             update as user new Case(Id = demo.Id, Priority = 'High');
             Test.startTest();
-            CasePriorityRecoveryView rejected = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            CasePriorityRecoveryView rejected = approveAs(preview.planNumber, supervisor);
             CasePriorityRecovery.Result fresh = prepare(run);
             Test.stopTest();
 
@@ -91,11 +107,14 @@ private class CasePriorityRecoveryTest {
             String run = escalate(demo);
             String first = prepare(run).planNumber;
             String second = prepare(run).planNumber;
+            User supervisor = reviewer('recvtwo');
+            submit(first, supervisor);
+            submit(second, supervisor);
             update as user new Case(Id = demo.Id, Subject = 'Updated while the recovery was in review');
 
             Test.startTest();
-            CasePriorityRecoveryView approved = CasePriorityRecovery.approveRecovery(first);
-            CasePriorityRecoveryView rejected = CasePriorityRecovery.approveRecovery(second);
+            CasePriorityRecoveryView approved = approveAs(first, supervisor);
+            CasePriorityRecoveryView rejected = approveAs(second, supervisor);
             Test.stopTest();
 
             System.assertEquals('RESTORED', approved.status);
@@ -107,30 +126,57 @@ private class CasePriorityRecoveryTest {
     }
 
     @IsTest
-    static void anotherReviewerCannotApproveAndTheOwnerCannotApproveAnExpiredPlan() {
+    static void onlyTheAssignedSupervisorCanOpenThePlanAndTheDeadlineStillApplies() {
         User first = reviewer('recvone');
         User second = reviewer('recvtwo');
-        Id caseId;
-        String planNumber;
         System.runAs(first) {
             Case demo = freshCase();
-            caseId = demo.Id;
-            planNumber = prepare(escalate(demo)).planNumber;
-        }
-        System.runAs(second) {
-            CasePriorityRecoveryView blocked = CasePriorityRecovery.approveRecovery(planNumber);
+            String planNumber = prepare(escalate(demo)).planNumber;
+            System.assertEquals('UNAVAILABLE', approveAs(planNumber, second).status, 'Drafts are private.');
+            submit(planNumber, second);
+            CasePriorityRecoveryView blocked = approveAs(planNumber, reviewer('recvoth'));
             System.assertEquals('UNAVAILABLE', blocked.status);
             System.assertEquals(null, blocked.caseNumber);
-        }
-        System.runAs(first) {
             Recovery_Plan__c plan = [SELECT Id FROM Recovery_Plan__c WHERE Name = :planNumber WITH SYSTEM_MODE];
             Test.setCreatedDate(plan.Id, System.now().addMinutes(-16));
             Test.startTest();
-            CasePriorityRecoveryView expired = CasePriorityRecovery.approveRecovery(planNumber);
+            CasePriorityRecoveryView expired = approveAs(planNumber, second);
             Test.stopTest();
             System.assertEquals('EXPIRED', expired.status);
             System.assertEquals(false, expired.canApprove);
-            assertPriority(caseId, 'High', 1);
+            assertPriority(demo.Id, 'High', 1);
+        }
+    }
+
+    @IsTest
+    static void requesterCannotSelfAssignOrApproveEvenWithSupervisorPermission() {
+        User requester = reviewer('recvone');
+        User supervisor = reviewer('recvtwo');
+        User ordinaryUser = reviewer('recvbase');
+        User anotherSupervisor = reviewer('recvoth');
+        System.runAs(requester) {
+            Case demo = freshCase();
+            String planNumber = prepare(escalate(demo)).planNumber;
+            System.assert(FeatureManagement.checkPermission('Approve_Assigned_Case_Recovery'));
+            Test.startTest();
+            System.assertEquals('READY', CasePriorityRecovery.submitRecovery(planNumber, requester.Username).status);
+            System.assertEquals('READY', CasePriorityRecovery.submitRecovery(planNumber, ordinaryUser.Username).status);
+            submit(planNumber, supervisor);
+            CasePriorityRecoveryView denied = CasePriorityRecovery.approveRecovery(planNumber);
+            System.assertEquals('SELF_APPROVAL_BLOCKED', denied.status);
+            System.assertEquals('SUBMITTED',
+                CasePriorityRecovery.submitRecovery(planNumber, anotherSupervisor.Username).status);
+            Test.stopTest();
+
+            Recovery_Plan__c plan = [
+                SELECT State__c, Assigned_Reviewer__c, Approved_At__c, Approved_By__c
+                FROM Recovery_Plan__c WHERE Name = :planNumber WITH SYSTEM_MODE
+            ];
+            System.assertEquals('SUBMITTED', plan.State__c);
+            System.assertEquals(supervisor.Id, plan.Assigned_Reviewer__c);
+            System.assertEquals(null, plan.Approved_At__c);
+            System.assertEquals(null, plan.Approved_By__c);
+            assertPriority(demo.Id, 'High', 1);
         }
     }
 
@@ -150,22 +196,35 @@ private class CasePriorityRecoveryTest {
     @IsTest
     static void oneApprovalRestoresCaseAndTaskAndReplayDoesNotWriteAgain() {
         System.runAs(reviewer('recvone')) {
-            Case demo = freshCase();
+            User supervisor = reviewer('recvstd');
+            Case demo = freshCase(supervisor.Id);
             Date originalDue = Date.today().addDays(7);
             Date rescheduledDue = originalDue.addDays(3);
-            Task followUp = freshTask(demo.Id, originalDue);
+            Task followUp = freshTask(demo.Id, originalDue, supervisor.Id);
             String run = escalatePair(demo, followUp, rescheduledDue);
             Test.startTest();
             CasePriorityRecovery.Result preview = prepare(run);
             System.assertEquals('READY', preview.status, preview.message);
             CasePriorityRecoveryView review = CasePriorityRecovery.loadReview(preview.planNumber);
-            System.assertEquals(true, review.canApprove);
+            System.assertEquals(false, review.canApprove);
+            System.assertEquals(true, review.canSubmit);
             System.assertEquals(followUp.Id, review.taskId);
             System.assertEquals(rescheduledDue, review.currentTaskDueDate);
             System.assertEquals(originalDue, review.proposedTaskDueDate);
             assertPair(demo.Id, followUp.Id, 'High', rescheduledDue, 1, 1);
-            CasePriorityRecoveryView restored = CasePriorityRecovery.approveRecovery(preview.planNumber);
-            CasePriorityRecoveryView replay = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            submit(preview.planNumber, supervisor);
+            CasePriorityRecoveryView restored;
+            CasePriorityRecoveryView replay;
+            System.runAs(supervisor) {
+                System.assertEquals(0, [SELECT count() FROM Agent_Action_Run__c WHERE Name = :run WITH USER_MODE],
+                    'Reviewing an assigned plan must not grant access to the underlying private journal.');
+                CasePriorityRecoveryView pending = CasePriorityRecovery.loadReview(preview.planNumber);
+                System.assertEquals(true, pending.canApprove, pending.message);
+                System.assertEquals(false, pending.canSubmit);
+                System.assertEquals(followUp.Id, pending.taskId);
+                restored = CasePriorityRecovery.approveRecovery(preview.planNumber);
+                replay = CasePriorityRecovery.approveRecovery(preview.planNumber);
+            }
             Test.stopTest();
 
             System.assertEquals('RESTORED', restored.status);
@@ -177,10 +236,14 @@ private class CasePriorityRecoveryTest {
 
             String planNumber = preview.planNumber;
             Recovery_Plan__c receipt = [
-                SELECT Approved_By__c, Approved_At__c, Restored_Revision__c, Restored_Task_Revision__c
+                SELECT CreatedById, Assigned_Reviewer__c, Submitted_At__c, Approved_By__c, Approved_At__c,
+                    Restored_Revision__c, Restored_Task_Revision__c
                 FROM Recovery_Plan__c WHERE Name = :planNumber WITH SYSTEM_MODE
             ];
-            System.assertEquals(UserInfo.getUserId(), receipt.Approved_By__c);
+            System.assertEquals(UserInfo.getUserId(), receipt.CreatedById);
+            System.assertEquals(supervisor.Id, receipt.Assigned_Reviewer__c);
+            System.assertEquals(supervisor.Id, receipt.Approved_By__c);
+            System.assert(receipt.Submitted_At__c <= receipt.Approved_At__c);
             System.assertEquals(restored.approvedAt, receipt.Approved_At__c);
             System.assertEquals(2, receipt.Restored_Revision__c);
             System.assertEquals(2, receipt.Restored_Task_Revision__c);
@@ -212,6 +275,7 @@ private class CasePriorityRecoveryTest {
             String run = escalatePair(demo, followUp, rescheduledDue);
             CasePriorityRecovery.Result preview = prepare(run);
             System.assertEquals('READY', preview.status, preview.message);
+            submit(preview.planNumber, reviewer('recvtwo'));
 
             update as user new Case(Id = demo.Id, Subject = 'Newer Case edit');
             Test.startTest();
@@ -235,6 +299,7 @@ private class CasePriorityRecoveryTest {
             String run = escalatePair(demo, followUp, rescheduledDue);
             CasePriorityRecovery.Result preview = prepare(run);
             System.assertEquals('READY', preview.status, preview.message);
+            submit(preview.planNumber, reviewer('recvtwo'));
 
             update as user new Task(Id = followUp.Id, ActivityDate = rescheduledDue.addDays(1));
             update as user new Task(Id = followUp.Id, ActivityDate = rescheduledDue);
@@ -265,7 +330,7 @@ private class CasePriorityRecoveryTest {
     }
 
     private static void assertBlockedPair(String planNumber) {
-        CasePriorityRecoveryView review = CasePriorityRecovery.approveRecovery(planNumber);
+        CasePriorityRecoveryView review = approveAs(planNumber, reviewer('recvtwo'));
         System.assertEquals('STALE', review.status);
         System.assertEquals(false, review.canApprove);
         Recovery_Plan__c plan = [
@@ -290,8 +355,12 @@ private class CasePriorityRecoveryTest {
     }
 
     private static Task freshTask(Id caseId, Date dueDate) {
+        return freshTask(caseId, dueDate, UserInfo.getUserId());
+    }
+
+    private static Task freshTask(Id caseId, Date dueDate, Id ownerId) {
         Task followUp = new Task(
-            WhatId = caseId, Subject = 'Synthetic follow-up', ActivityDate = dueDate,
+            WhatId = caseId, OwnerId = ownerId, Subject = 'Synthetic follow-up', ActivityDate = dueDate,
             Status = 'Not Started', Priority = 'Normal'
         );
         insert as user followUp;
@@ -312,21 +381,27 @@ private class CasePriorityRecoveryTest {
         return result.runNumber;
     }
 
-    private static User fixtureUser(String alias) {
+    private static User fixtureUser(String alias, Id profileId) {
         String address = alias + '.' + EncodingUtil.convertToHex(Crypto.generateAesKey(128)) + '@example.invalid';
         return new User(
-            Alias = alias, Email = address, Username = address, ProfileId = UserInfo.getProfileId(),
+            Alias = alias, Email = address, Username = address, ProfileId = profileId,
             LastName = 'Case Recovery Test', EmailEncodingKey = 'UTF-8', LanguageLocaleKey = 'en_US',
             LocaleSidKey = 'en_US', TimeZoneSidKey = 'America/Los_Angeles'
         );
     }
 
     private static User reviewer(String alias) {
-        return [SELECT Id FROM User WHERE Alias = :alias AND LastName = 'Case Recovery Test' WITH SYSTEM_MODE LIMIT 1];
+        return [SELECT Id, Username FROM User WHERE Alias = :alias AND LastName = 'Case Recovery Test'
+            WITH SYSTEM_MODE LIMIT 1];
     }
 
     private static Case freshCase() {
-        Case demo = new Case(Subject = 'Synthetic priority recovery case', Status = 'New', Origin = 'Web', Priority = 'Low');
+        return freshCase(UserInfo.getUserId());
+    }
+
+    private static Case freshCase(Id ownerId) {
+        Case demo = new Case(OwnerId = ownerId, Subject = 'Synthetic priority recovery case',
+            Status = 'New', Origin = 'Web', Priority = 'Low');
         insert as user demo;
         return [SELECT Id, CaseNumber FROM Case WHERE Id = :demo.Id WITH USER_MODE];
     }
@@ -345,6 +420,21 @@ private class CasePriorityRecoveryTest {
         CasePriorityRecovery.Request request = new CasePriorityRecovery.Request();
         request.runNumber = runNumber;
         return CasePriorityRecovery.prepare(new List<CasePriorityRecovery.Request>{ request })[0];
+    }
+
+    private static void submit(String planNumber, User supervisor) {
+        CasePriorityRecoveryView submitted = CasePriorityRecovery.submitRecovery(planNumber, supervisor.Username);
+        System.assertEquals('SUBMITTED', submitted.status, submitted.message);
+        System.assertNotEquals(null, submitted.submittedAt);
+        System.assertEquals(false, submitted.canApprove);
+    }
+
+    private static CasePriorityRecoveryView approveAs(String planNumber, User supervisor) {
+        CasePriorityRecoveryView result;
+        System.runAs(supervisor) {
+            result = CasePriorityRecovery.approveRecovery(planNumber);
+        }
+        return result;
     }
 
     private static void assertPriority(Id caseId, String priority, Decimal revision) {

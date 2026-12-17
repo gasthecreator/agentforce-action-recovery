@@ -1,19 +1,19 @@
 # 60-second Agentforce Action Recovery demo
 
-**0–12 seconds · Show Case and Task Escalation in Agentforce Builder**
+**0–15 seconds · Show the Agentforce preview and requester handoff**
 
-> A support rep can ask Agentforce to raise a Case to High and move its follow-up Task's due date. After confirmation, Salesforce saves both edits and journals them under one run.
+> Agentforce raises the Case priority and reschedules its follow-up Task under one journal run. The requester previews the undo and submits it to a different supervisor. Salesforce blocked self-approval on both test plans.
 
-**12–28 seconds · Open plan `RP-0002` in Case Priority Recovery**
+**15–32 seconds · Open the receipt for `RP-0005`**
 
-> One approval restored the Case to Low and the Task's due date to December 26. The receipt records the restored revision of each record.
+> The supervisor opened the same plan and approved it once. The Case returned to Low and the Task returned to its December 27 due date. One receipt names the approver and records both restored revisions.
 
-**28–48 seconds · Open plans `RP-0004` and `RP-0003`**
+**32–50 seconds · Open the blocked plan `RP-0006`**
 
-> Here a newer Case edit set the priority to Medium. Recovery blocked both restores and kept the Task due December 29. In this run, only the Task was edited. Its December 31 due date and the Case's High priority both survived.
+> Here the Task due date moved after submission. When the supervisor tried to approve, Salesforce blocked both restores. The Task kept its newer January 1 date, and the Case stayed High.
 
-**48–60 seconds · Show the verified outcomes in the README**
+**50–60 seconds · Show the verified outcomes in the README**
 
-> At approval, Apex locks both records and checks their revisions against the journal. If either revision changed, the plan goes stale before either record is written. All 13 Apex tests and seven simulated Agentforce checks passed.
+> At approval, Apex locks both records and rechecks their revisions before either write. Fourteen Apex tests and nine Agentforce simulations passed.
 
-The recorded plans are in the original Developer Edition org. To recreate them, use [fresh synthetic Cases and Tasks](../README.md#demo-a-case-and-follow-up-task).
+To recreate the live handoff, use [two Salesforce users with the demo permissions](../README.md#preview-and-approve-a-recovery) and [fresh synthetic Cases and Tasks](../README.md#demo-a-case-and-follow-up-task).

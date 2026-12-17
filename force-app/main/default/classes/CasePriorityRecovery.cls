@@ -2,6 +2,7 @@ public with sharing class CasePriorityRecovery {
     private static final String ESCALATION_OPERATION = 'EscalateCasePriority/v1';
     private static final Integer REVIEW_MINUTES = 15;
     private static final String READY = 'READY';
+    private static final String SUBMITTED = 'SUBMITTED';
     private static final String STALE = 'STALE';
     private static final String EXPIRED = 'EXPIRED';
     private static final String RESTORED = 'RESTORED';
@@ -10,6 +11,8 @@ public with sharing class CasePriorityRecovery {
         'Recovery blocked. Case priority changed after the original action.';
     private static final String COMPOUND_NEWER_EDIT =
         'Recovery blocked. The Case or follow-up Task changed after the original action.';
+
+    private enum ReviewAction { LOAD, SUBMIT, APPROVE }
 
     public class Request {
         @InvocableVariable(label='Original action run number'
@@ -69,6 +72,66 @@ public with sharing class CasePriorityRecovery {
                 && dueDate.Action_Run__c == priority.Action_Run__c && taskId != null
                 && taskId.getSObjectType() == Task.SObjectType
                 && originalDueDate != null && updatedDueDate != null && originalDueDate != updatedDueDate;
+        }
+    }
+
+    // These private records stay behind the plan's participant check. Case and Task access always uses user mode.
+    private without sharing class PlanRecords {
+        List<Recovery_Plan__c> find(String planNumber, Id actor, Boolean supervisor, String lockClause) {
+            String participant = supervisor
+                ? '(CreatedById = :actor OR (Assigned_Reviewer__c = :actor AND Submitted_At__c != NULL))'
+                : 'CreatedById = :actor';
+            return Database.queryWithBinds(
+                'SELECT Id, Name, CreatedDate, CreatedById, CreatedBy.Name, Case__c, Original_Change__c, State__c, '
+                + 'Expected_Priority__c, Proposed_Priority__c, Expected_Revision__c, Approved_At__c, '
+                + 'Approved_By__r.Name, Restored_Revision__c, Original_Task_Change__c, Expected_Task_Due_Date__c, '
+                + 'Proposed_Task_Due_Date__c, Expected_Task_Revision__c, Restored_Task_Revision__c, '
+                + 'Assigned_Reviewer__c, Assigned_Reviewer__r.Name, Submitted_At__c '
+                + 'FROM Recovery_Plan__c WHERE Name = :number AND ' + participant + lockClause,
+                new Map<String, Object>{ 'number' => planNumber, 'actor' => actor }, AccessLevel.SYSTEM_MODE
+            );
+        }
+
+        Journal journalFor(Recovery_Plan__c plan, Boolean requester, String lockClause) {
+            Set<Id> changeIds = new Set<Id>{ plan.Original_Change__c };
+            if (plan.Original_Task_Change__c != null) {
+                changeIds.add(plan.Original_Task_Change__c);
+            }
+            Journal journal = new Journal();
+            for (Agent_Action_Change__c line : (List<Agent_Action_Change__c>) Database.queryWithBinds(
+                'SELECT Id, Case__c, Before_Value__c, After_Value__c, After_Revision__c, Field_API_Name__c, '
+                + 'Task_Record_Id__c, Action_Run__c, Action_Run__r.Name, Action_Run__r.Operation__c '
+                + 'FROM Agent_Action_Change__c WHERE Id IN :changeIds' + lockClause,
+                new Map<String, Object>{ 'changeIds' => changeIds },
+                requester ? AccessLevel.USER_MODE : AccessLevel.SYSTEM_MODE
+            )) {
+                journal.add(line);
+            }
+            return journal;
+        }
+
+        Id findSupervisor(String username, Id requester) {
+            if (String.isBlank(username)) {
+                return null;
+            }
+            List<PermissionSetAssignment> assignments = [
+                SELECT AssigneeId FROM PermissionSetAssignment
+                WHERE Assignee.Username = :username AND Assignee.IsActive = true AND AssigneeId != :requester
+                    AND PermissionSet.Name = 'Case_Recovery_Supervisor' AND IsActive = true
+                WITH SYSTEM_MODE LIMIT 1
+            ];
+            return assignments.isEmpty() ? null : assignments[0].AssigneeId;
+        }
+
+        void save(Recovery_Plan__c plan) {
+            update as system plan;
+        }
+
+        Recovery_Plan__c receipt(Id planId) {
+            return [
+                SELECT Assigned_Reviewer__r.Name, Submitted_At__c, Approved_By__r.Name, Approved_At__c
+                FROM Recovery_Plan__c WHERE Id = :planId WITH SYSTEM_MODE
+            ];
         }
     }
 
@@ -208,58 +271,60 @@ public with sharing class CasePriorityRecovery {
                 result.message += ' Restore the follow-up Task due date from ' + String.valueOf(plan.Expected_Task_Due_Date__c)
                     + ' to ' + String.valueOf(plan.Proposed_Task_Due_Date__c) + ' in the same approval.';
             }
-            result.message += ' Open the review page to approve.';
+            result.message += ' Open the review page to submit the plan to a different supervisor for approval.';
         }
         return results;
     }
 
     @AuraEnabled
     public static CasePriorityRecoveryView loadReview(String planNumber) {
-        return review(planNumber, false);
+        return review(planNumber, ReviewAction.LOAD, null);
+    }
+
+    @AuraEnabled
+    public static CasePriorityRecoveryView submitRecovery(String planNumber, String supervisorUsername) {
+        return review(planNumber, ReviewAction.SUBMIT, supervisorUsername?.trim());
     }
 
     @AuraEnabled
     public static CasePriorityRecoveryView approveRecovery(String planNumber) {
-        return review(planNumber, true);
+        return review(planNumber, ReviewAction.APPROVE, null);
     }
 
-    private static CasePriorityRecoveryView review(String planNumber, Boolean approving) {
+    private static CasePriorityRecoveryView review(String planNumber, ReviewAction action, String supervisorUsername) {
         CasePriorityRecoveryView view = new CasePriorityRecoveryView();
         view.status = UNAVAILABLE;
         view.message = 'This recovery plan is unavailable to the current user.';
         view.canApprove = false;
+        view.canSubmit = false;
         if (!canReview() || String.isBlank(planNumber)) {
             return view;
         }
 
-        Id reviewer = UserInfo.getUserId();
-        String lockSuffix = approving ? ' FOR UPDATE' : '';
-        List<Recovery_Plan__c> plans = Database.queryWithBinds(
-            'SELECT Id, Name, CreatedDate, Case__c, Original_Change__c, State__c, Expected_Priority__c, '
-            + 'Proposed_Priority__c, Expected_Revision__c, Approved_At__c, Restored_Revision__c, '
-            + 'Original_Task_Change__c, Expected_Task_Due_Date__c, Proposed_Task_Due_Date__c, '
-            + 'Expected_Task_Revision__c, Restored_Task_Revision__c '
-            + 'FROM Recovery_Plan__c WHERE Name = :number AND CreatedById = :reviewer' + lockSuffix,
-            new Map<String, Object>{ 'number' => normalize(planNumber), 'reviewer' => reviewer },
-            AccessLevel.SYSTEM_MODE
-        );
+        Id actor = UserInfo.getUserId();
+        Boolean supervisor = FeatureManagement.checkPermission('Approve_Assigned_Case_Recovery');
+        String lockSuffix = action == ReviewAction.LOAD ? '' : ' FOR UPDATE';
+        PlanRecords records = new PlanRecords();
+        List<Recovery_Plan__c> plans = records.find(normalize(planNumber), actor, supervisor, lockSuffix);
         if (plans.size() != 1) {
             return view;
         }
         Recovery_Plan__c plan = plans[0];
-        Set<Id> changeIds = new Set<Id>{ plan.Original_Change__c };
-        if (plan.Original_Task_Change__c != null) {
-            changeIds.add(plan.Original_Task_Change__c);
+        Boolean requester = plan.CreatedById == actor;
+        if (action == ReviewAction.SUBMIT && !requester) {
+            return view;
         }
-        Journal journal = new Journal();
-        for (Agent_Action_Change__c line : (List<Agent_Action_Change__c>) Database.queryWithBinds(
-            'SELECT Id, Case__c, Before_Value__c, After_Value__c, After_Revision__c, Field_API_Name__c, '
-            + 'Task_Record_Id__c, Action_Run__c, Action_Run__r.Name, Action_Run__r.Operation__c '
-            + 'FROM Agent_Action_Change__c WHERE Id IN :changeIds' + lockSuffix,
-            new Map<String, Object>{ 'changeIds' => changeIds }, AccessLevel.USER_MODE
-        )) {
-            journal.add(line);
+        if (action == ReviewAction.APPROVE) {
+            if (requester) {
+                view.status = 'SELF_APPROVAL_BLOCKED';
+                view.message = 'The requester cannot approve their own recovery plan.';
+                return view;
+            }
+            if (!supervisor || plan.Assigned_Reviewer__c != actor || plan.Submitted_At__c == null) {
+                return view;
+            }
         }
+        Journal journal = records.journalFor(plan, requester, lockSuffix);
         if (!journal.isValid() || journal.priority.Id != plan.Original_Change__c
             || journal.priority.Case__c != plan.Case__c) {
             return view;
@@ -305,15 +370,21 @@ public with sharing class CasePriorityRecovery {
         view.proposedPriority = plan.Proposed_Priority__c;
         view.expectedRevision = plan.Expected_Revision__c;
         view.expiresAt = plan.CreatedDate.addMinutes(REVIEW_MINUTES);
+        view.requestedBy = plan.CreatedBy.Name;
+        view.assignedReviewer = plan.Assigned_Reviewer__r?.Name;
+        view.submittedAt = plan.Submitted_At__c;
         if (plan.State__c == RESTORED) {
             view.status = RESTORED;
             view.message = compound ? 'This recovery already restored the Case priority and Task due date.'
                 : 'This recovery already restored the Case priority.';
             view.approvedAt = plan.Approved_At__c;
+            view.approvedBy = plan.Approved_By__r?.Name;
             view.restoredRevision = plan.Restored_Revision__c;
             view.restoredTaskRevision = plan.Restored_Task_Revision__c;
             return view;
         }
+        Boolean transitionsPlan = (action == ReviewAction.SUBMIT && plan.State__c == READY)
+            || (action == ReviewAction.APPROVE && plan.State__c == SUBMITTED);
         if (plan.State__c == STALE || plan.Proposed_Priority__c != journal.priority.Before_Value__c
             || plan.Expected_Priority__c != journal.priority.After_Value__c
             || plan.Expected_Revision__c != journal.priority.After_Revision__c
@@ -322,28 +393,47 @@ public with sharing class CasePriorityRecovery {
                 || plan.Expected_Task_Due_Date__c != journal.updatedDueDate
                 || plan.Expected_Task_Revision__c != journal.dueDate.After_Revision__c
                 || !matchesTask(followUp, ticket.Id, plan.Expected_Task_Due_Date__c, plan.Expected_Task_Revision__c)))) {
-            return block(plan, view, STALE, compound ? COMPOUND_NEWER_EDIT : NEWER_EDIT, approving);
+            return block(plan, view, STALE, compound ? COMPOUND_NEWER_EDIT : NEWER_EDIT, transitionsPlan, records);
         }
         if (plan.State__c == EXPIRED || System.now() >= view.expiresAt) {
-            return block(plan, view, EXPIRED, 'This review expired. Create a new recovery preview.', approving);
+            return block(plan, view, EXPIRED, 'This review expired. Create a new recovery preview.', transitionsPlan, records);
         }
-        if (plan.State__c != READY) {
-            return view;
-        }
-        if (!approving) {
+        if (plan.State__c == READY && requester) {
             view.status = READY;
-            view.canApprove = true;
-            view.message = compound ? 'Review both changes and approve to restore them together.'
-                : 'Review the proposed priority and approve to restore it.';
-            return view;
+            view.canSubmit = true;
+            view.message = 'Review the proposed changes and submit the plan to a different supervisor.';
+            if (action == ReviewAction.SUBMIT) {
+                Id assignee = records.findSupervisor(supervisorUsername, actor);
+                if (assignee == null) {
+                    view.message = 'Enter the Salesforce username of a different active user with the Case Recovery Supervisor permission set.';
+                    return view;
+                }
+                records.save(new Recovery_Plan__c(
+                    Id = plan.Id, State__c = SUBMITTED, Assigned_Reviewer__c = assignee, Submitted_At__c = System.now()
+                ));
+                Recovery_Plan__c saved = records.receipt(plan.Id);
+                view.status = SUBMITTED;
+                view.canSubmit = false;
+                view.assignedReviewer = saved.Assigned_Reviewer__r.Name;
+                view.submittedAt = saved.Submitted_At__c;
+                view.message = 'Submitted for supervisor review. Share the recovery plan number with your assigned reviewer.';
+            }
+        } else if (plan.State__c == SUBMITTED) {
+            if (action == ReviewAction.APPROVE) {
+                return restore(plan, ticket, followUp, view, actor, records);
+            }
+            view.status = SUBMITTED;
+            view.canApprove = !requester && supervisor && plan.Assigned_Reviewer__c == actor;
+            view.message = view.canApprove ? 'Confirm the reviewed changes to restore them together.'
+                : 'Waiting for the assigned supervisor to approve.';
         }
-        return restore(plan, ticket, followUp, view, reviewer);
+        return view;
     }
 
     private static CasePriorityRecoveryView block(Recovery_Plan__c plan, CasePriorityRecoveryView view,
-        String state, String message, Boolean approving) {
-        if (approving && plan.State__c == READY) {
-            update as system new Recovery_Plan__c(Id = plan.Id, State__c = state);
+        String state, String message, Boolean transitionsPlan, PlanRecords records) {
+        if (transitionsPlan) {
+            records.save(new Recovery_Plan__c(Id = plan.Id, State__c = state));
         }
         view.status = state;
         view.message = message;
@@ -351,7 +441,7 @@ public with sharing class CasePriorityRecovery {
     }
 
     private static CasePriorityRecoveryView restore(Recovery_Plan__c plan, Case ticket, Task followUp,
-        CasePriorityRecoveryView view, Id reviewer) {
+        CasePriorityRecoveryView view, Id reviewer, PlanRecords records) {
         Boolean compound = followUp != null;
         Savepoint checkpoint = Database.setSavepoint();
         try {
@@ -377,15 +467,13 @@ public with sharing class CasePriorityRecovery {
             }
             Decimal restoredCaseRevision = caseRevision(verifiedCase, compound);
             Decimal restoredTaskRevision = compound ? verifiedTask.Compound_Revision__c : null;
-            update as system new Recovery_Plan__c(
+            records.save(new Recovery_Plan__c(
                 Id = plan.Id, State__c = RESTORED, Approved_By__c = reviewer, Approved_At__c = System.now(),
                 Restored_Revision__c = restoredCaseRevision, Restored_Task_Revision__c = restoredTaskRevision
-            );
-            Id planId = plan.Id;
-            Recovery_Plan__c receipt = [
-                SELECT Approved_At__c FROM Recovery_Plan__c WHERE Id = :planId WITH SYSTEM_MODE
-            ];
+            ));
+            Recovery_Plan__c receipt = records.receipt(plan.Id);
             view.approvedAt = receipt.Approved_At__c;
+            view.approvedBy = receipt.Approved_By__r.Name;
             view.status = RESTORED;
             view.message = 'Case priority restored to ' + verifiedCase.Priority + '.';
             view.currentPriority = verifiedCase.Priority;

@@ -8,7 +8,12 @@
         <enabled>true</enabled>
         <name>Review_Case_Priority_Recovery</name>
     </customPermissions>
-    <description>Grants the recovery preview action and approval controller. Case editing and journal access are checked separately.</description>
+    <description>Grants the recovery preview and review screen. Approval requires a separate supervisor assignment.</description>
+    <fieldPermissions>
+        <editable>false</editable>
+        <field>Case.Priority_Revision__c</field>
+        <readable>true</readable>
+    </fieldPermissions>
     <fieldPermissions>
         <editable>false</editable>
         <field>Case.Compound_Revision__c</field>
