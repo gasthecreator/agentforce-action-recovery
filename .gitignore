@@ -1,0 +1,13 @@
+.sf/
+.sfdx/
+.DS_Store
+
+# Local credentials and Salesforce CLI auth exports
+.env
+.env.*
+authFile.json
+sfdxAuthUrl*
+*.key
+*.pem
+*.p12
+*.pfx

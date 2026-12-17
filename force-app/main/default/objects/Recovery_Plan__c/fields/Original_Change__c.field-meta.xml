@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Original_Change__c</fullName>
+    <deleteConstraint>SetNull</deleteConstraint>
+    <label>Original Change</label>
+    <referenceTo>Agent_Action_Change__c</referenceTo>
+    <relationshipLabel>Priority Recovery Plans</relationshipLabel>
+    <relationshipName>Priority_Recovery_Plans</relationshipName>
+    <required>false</required>
+    <type>Lookup</type>
+</CustomField>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomPermission xmlns="http://soap.sforce.com/2006/04/metadata">
+    <description>May preview and approve Case priority recovery plans.</description>
+    <isLicensed>false</isLicensed>
+    <label>Review Case Priority Recovery</label>
+</CustomPermission>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Approved_By__c</fullName>
+    <deleteConstraint>SetNull</deleteConstraint>
+    <label>Approved By</label>
+    <referenceTo>User</referenceTo>
+    <relationshipLabel>Priority Recovery Plans</relationshipLabel>
+    <relationshipName>Approved_Priority_Recovery_Plans</relationshipName>
+    <required>false</required>
+    <type>Lookup</type>
+</CustomField>
