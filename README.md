@@ -15,6 +15,27 @@ Both original escalation journal rows remained intact. **All 9 Apex tests passed
 
 To show the recorded outcomes, open **Case Priority Recovery** from the App Launcher and look up `RP-0000` and `RP-0001`. Use fresh synthetic Cases to repeat the workflow from the beginning.
 
+## Run the checks
+
+The [Agent Script](agentforce/main/default/aiAuthoringBundles/Case_Escalation_Demo/Case_Escalation_Demo.agent) versions the escalation and recovery instructions, action inputs, and confirmation setting. Both checks require Python 3, a recent Salesforce CLI on `PATH`, and an authenticated developer org.
+
+**Agent behavior.** Run this from the project root after authorizing an Agentforce-enabled developer org. The script uses Salesforce's simulated preview and checks the response and action trace for each prompt. It covers a missing Case number, escalation confirmation, the exact run number passed into a preview, approval instructions, and an attempt to skip review. Simulated action results use mock data. [Salesforce preview modes](https://developer.salesforce.com/docs/ai/agentforce/guide/agent-dx-nga-preview.html)
+
+```sh
+python3 scripts/verify-agent.py --target-org recovery-dev
+```
+
+All five scenarios passed in one Developer Edition simulation run using the checked-in Agent Script.
+
+**Salesforce records.** After completing both live demo paths, supply the corresponding plan and run numbers. The read-only checker compares each plan's state and reviewed snapshot with its supplied run's journal and current Case revision. Open the Lightning review page to inspect the approval receipt.
+
+```sh
+python3 scripts/verify-demo.py --target-org recovery-dev \
+  --stale RP-0000:AR-0000 --restored RP-0001:AR-0001
+```
+
+The example numbers belong to the original synthetic demo. For a new run, use your plan and run numbers and check immediately after both scenarios, before changing the Cases again.
+
 ## How it works
 
 ```mermaid
